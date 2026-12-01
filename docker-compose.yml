@@ -1,0 +1,29 @@
+name: tinvest
+
+services:
+  backend:
+    build:
+      context: ./src/backend
+      dockerfile: Dockerfile
+    image: tinvest-backend:local
+    env_file:
+      - ./src/backend/.env
+    environment:
+      # Внутри контейнера сервер должен слушать все интерфейсы
+      TINVEST_API_HOST: 0.0.0.0
+      TINVEST_API_PORT: "8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      # Скачанные свечи и universe переживают пересоздание контейнера
+      - ./src/backend/data:/app/data
+
+  frontend:
+    build:
+      context: ./src/frontend
+      dockerfile: Dockerfile
+    image: tinvest-frontend:local
+    env_file:
+      - ./src/frontend/.env
+    ports:
+      - "5173:80"

@@ -2,14 +2,108 @@
 
 Финансовая аналитика российского рынка на основе T-Invest API.
 
-## План
+## Структура
 
-1. Анализ распределения доходностей и волатильности российских финансовых инструментов и их зависимости от характеристик инструментов.
-2. Исследование влияния торговых объёмов на динамику цен и краткосрочную волатильность акций.
-3. Анализ корреляционных связей между доходностями различных финансовых инструментов и их изменения в зависимости от рыночных условий.
-4. Исследование временных закономерностей финансовых показателей и проверка статистических гипотез о наличии автокорреляции и устойчивости волатильности.
-5. При наличии достаточного объёма и качества данных — построение модели для прогнозирования повышенной волатильности финансовых инструментов на заданном временном горизонте.
+```
+.
+├── docker-compose.yml
+├── src
+│   ├── backend/          # FastAPI + аналитика (Python 3.12, uv)
+│   │   ├── Dockerfile
+│   │   ├── .env.example
+│   │   ├── tinvest/
+│   │   └── tests/
+│   └── frontend/         # React + Vite + ECharts
+│       ├── Dockerfile
+│       ├── nginx.conf.template
+│       └── .env.example
+├── plans/
+└── ...
+```
 
-## Окружение
+Бэкенд и фронтенд — самостоятельные проекты со своими `.env`, Dockerfile'ами и
+зависимостями. Корневой `docker-compose.yml` связывает их.
 
-Нужны Python 3.12 (`py -3`) и uv.
+## Быстрый старт (Docker)
+
+Нужны Docker и Docker Compose v2.
+
+```bash
+cp src/backend/.env.example src/backend/.env     # затем вписать TINVEST_TOKEN
+cp src/frontend/.env.example src/frontend/.env
+docker compose up --build
+```
+
+- UI: <http://127.0.0.1:5173>
+- API: <http://127.0.0.1:8000/api/health>
+- Swagger: <http://127.0.0.1:8000/docs>
+
+Остановить: `Ctrl+C` или `docker compose down`.
+
+`nginx` во фронтенд-контейнере проксирует `/api` на сервис `backend`, поэтому
+из браузера всё ходит на один origin. Скачанные свечи лежат в
+`src/backend/data`, который смонтирован в контейнер и переживает пересоздание.
+
+### Запуск по отдельности
+
+```bash
+docker compose up --build backend    # только API, :8000
+docker compose up --build frontend   # только UI, :5173
+```
+
+Каждый сервис читает собственный env-файл: `src/backend/.env` и
+`src/frontend/.env`.
+
+## Переменные окружения
+
+### Backend — `src/backend/.env`
+
+| Переменная | Назначение |
+| --- | --- |
+| `TINVEST_TOKEN` | токен T-Invest API (обязателен) |
+| `TINVEST_RESEARCH_LOOKBACK_DAYS` | глубина истории по умолчанию |
+| `TINVEST_RESEARCH_MAX_NAMES` | максимум бумаг в выборке |
+| `TINVEST_RESEARCH_COMPARE_TICKER` | тикер для сравнения (опционально) |
+| `TINVEST_API_HOST` / `TINVEST_API_PORT` | адрес локального uvicorn |
+| `TINVEST_CORS_ORIGINS` | origin'ы через запятую для локальной разработки |
+
+В Docker значения `TINVEST_API_HOST=0.0.0.0` и `TINVEST_API_PORT=8000`
+задаются в `docker-compose.yml` и переопределяют `.env`.
+
+### Frontend — `src/frontend/.env`
+
+| Переменная | Назначение |
+| --- | --- |
+| `VITE_DEV_HOST` / `VITE_DEV_PORT` | адрес dev-сервера Vite |
+| `VITE_API_PROXY_TARGET` | куда Vite проксирует `/api` локально |
+| `BACKEND_HOST` / `BACKEND_PORT` | адрес backend для nginx внутри Docker |
+
+## Локальная разработка без Docker
+
+### Backend
+
+```bash
+cd src/backend
+cp .env.example .env
+uv sync
+uv run python -m tinvest.api     # http://127.0.0.1:8000
+```
+
+### Frontend
+
+```bash
+cd src/frontend
+cp .env.example .env
+npm install
+npm run dev                      # http://127.0.0.1:5173
+```
+
+Vite проксирует `/api` на `VITE_API_PROXY_TARGET` (по умолчанию
+`http://127.0.0.1:8000`).
+
+## Тесты
+
+```bash
+cd src/backend
+uv run pytest
+```
