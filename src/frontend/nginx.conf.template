@@ -1,0 +1,29 @@
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Docker embedded DNS: имя backend резолвится на каждый запрос,
+    # поэтому frontend-контейнер стартует и без запущенного backend.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $backend_url http://${BACKEND_HOST}:${BACKEND_PORT};
+
+    # API проксируется на backend-сервис; адрес берётся из env
+    # (BACKEND_HOST / BACKEND_PORT подставляются entrypoint'ом nginx).
+    location /api/ {
+        proxy_pass $backend_url;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # эксперименты могут считаться долго
+        proxy_read_timeout 300s;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

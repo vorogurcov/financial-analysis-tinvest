@@ -23,11 +23,23 @@ class RunRequest(BaseModel):
     sample: dict[str, Any] | None = None
 
 
-def _load_token() -> str:
-    root = project_root()
-    env_path = root / ".env"
+def _load_env() -> None:
+    """Load ``src/backend/.env`` for local runs; container env wins."""
+    env_path = project_root() / ".env"
     if env_path.is_file():
         load_dotenv(env_path)
+
+
+def _cors_origins() -> list[str]:
+    raw = os.getenv(
+        "TINVEST_CORS_ORIGINS",
+        "http://127.0.0.1:5173,http://localhost:5173",
+    )
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _load_token() -> str:
+    _load_env()
     token = os.getenv("TINVEST_TOKEN", "").strip()
     if not token:
         raise HTTPException(status_code=500, detail="TINVEST_TOKEN is empty. Set it in .env.")
@@ -35,10 +47,11 @@ def _load_token() -> str:
 
 
 def create_app() -> FastAPI:
+    _load_env()
     app = FastAPI(title="Tinvest Experiments", version="0.1.0")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_origins=_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
