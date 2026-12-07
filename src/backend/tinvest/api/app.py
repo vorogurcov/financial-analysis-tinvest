@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
-import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from tinvest.api.catalog import get_experiment, list_experiments
+from tinvest.catalog import get_experiment, list_experiments
 from tinvest.api.runs import run_manager
 from tinvest.common.paths import project_root
-from tinvest.research.universe import read_universe, universe_path
+from tinvest.research.universe import included_tickers
+
+logger = logging.getLogger(__name__)
 
 
 class RunRequest(BaseModel):
@@ -48,6 +50,13 @@ def _load_token() -> str:
 
 def create_app() -> FastAPI:
     _load_env()
+    # Close runs left behind by a previous API process so history does not show
+    # a permanently "running" job after a restart. A read-only history must not
+    # prevent the API from starting.
+    try:
+        run_manager.recover()
+    except OSError:
+        logger.exception("Could not recover interrupted runs")
     app = FastAPI(title="Tinvest Experiments", version="0.1.0")
     app.add_middleware(
         CORSMiddleware,
@@ -67,22 +76,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/tickers")
     def tickers() -> list[dict[str, str]]:
-        path = universe_path(project_root())
-        if not path.is_file():
-            return []
-        universe = pd.DataFrame(read_universe(project_root()))
-        included = universe.loc[universe["included"].astype(bool)].sort_values(
-            "ticker",
-            kind="mergesort",
-        )
-        return [
-            {
-                "ticker": str(row.ticker),
-                "name": str(row.name),
-                "sector": str(row.sector),
-            }
-            for row in included.itertuples(index=False)
-        ]
+        return included_tickers(project_root())
 
     @app.post("/api/runs")
     def start_run(body: RunRequest) -> dict[str, str]:
@@ -101,6 +95,34 @@ def create_app() -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"run_id": record.id}
+
+    @app.get("/api/runs")
+    def list_runs(
+        limit: int = 50,
+        offset: int = 0,
+        experiment: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+        records = run_manager.list(
+            limit=limit,
+            offset=offset,
+            experiment=experiment,
+            status=status,
+        )
+        return {
+            "runs": [record.to_summary_dict() for record in records],
+            "total": run_manager.count(experiment=experiment, status=status),
+            "limit": limit,
+            "offset": offset,
+        }
+
+    # Declared before /api/runs/{run_id}, otherwise "active" is treated as an id.
+    @app.get("/api/runs/active")
+    def active_run() -> dict[str, Any] | None:
+        record = run_manager.active()
+        return record.to_dict() if record is not None else None
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:

@@ -101,6 +101,23 @@ npm run dev                      # http://127.0.0.1:5173
 Vite проксирует `/api` на `VITE_API_PROXY_TARGET` (по умолчанию
 `http://127.0.0.1:8000`).
 
+### TUI
+
+Терминальный клиент работает без FastAPI и без браузера: он вызывает тот же
+`run_experiment()` в процессе и сохраняет прогоны в `src/backend/data/state/runs`.
+
+```bash
+cd src/backend
+uv sync --extra tui
+uv run tinvest-tui --demo      # синтетические данные, без токена и сети
+uv run tinvest-tui             # реальные эксперименты, TINVEST_TOKEN из .env
+```
+
+Клавиши: `r` / `Ctrl+R` — запуск, `h` — история, `[` / `]` — переключение
+графиков, `F5` — обновить историю, `Ctrl+L` — очистить лог, `q` — выход.
+Параметры формы генерируются из того же каталога `FieldSpec`, что и в web;
+графики строятся из `ChartSpec` без matplotlib.
+
 ## Тесты
 
 ```bash

@@ -17,8 +17,12 @@ dependencies = [
     "uvicorn[standard]",
 ]
 
+[project.optional-dependencies]
+tui = ["textual>=8.2,<9"]
+
 [project.scripts]
 tinvest-api = "tinvest.api.__main__:main"
+tinvest-tui = "tinvest.tui.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
@@ -40,4 +44,5 @@ dev = [
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
     "pytest>=9.2.0",
+    "textual>=8.2,<9",
 ]

@@ -375,3 +375,23 @@ def read_universe(root: Path | None = None) -> UniverseFrame:
     ):
         frame[column] = frame[column].astype(str)
     return UniverseFrame.build(frame)
+
+
+def included_tickers(root: Path | None = None) -> list[dict[str, str]]:
+    """Included instruments as plain dicts, shared by the API, TUI and agents."""
+    path = universe_path(root)
+    if not path.is_file():
+        return []
+    universe = pd.DataFrame(read_universe(root))
+    included = universe.loc[universe["included"].astype(bool)].sort_values(
+        "ticker",
+        kind="mergesort",
+    )
+    return [
+        {
+            "ticker": str(row.ticker),
+            "name": str(row.name),
+            "sector": str(row.sector),
+        }
+        for row in included.itertuples(index=False)
+    ]
