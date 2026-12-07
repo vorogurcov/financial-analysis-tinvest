@@ -187,3 +187,24 @@ def test_summary_dict_and_list() -> None:
     text = _render(records, width=80)
     assert "ARCH" in text
     assert "LB" in text
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    ["distribution", "volume", "correlation", "hypotheses", "vol_forecast"],
+)
+def test_demo_payloads_render_end_to_end(experiment: str) -> None:
+    """The synthetic payload of every experiment must render in the feed."""
+    from tinvest.tui.demo import demo_run_experiment
+
+    payload = demo_run_experiment(
+        experiment=experiment,
+        token="",
+        params={},
+        sample={},
+    )
+    summary = render_summary(payload["summary"], message=payload.get("message"))
+    assert _render(summary, width=80).strip()
+    assert payload["charts"]
+    for chart in payload["charts"]:
+        assert _render(render_chart(chart, width=80, height=18), width=80).strip()

@@ -2,10 +2,14 @@
 
 from tinvest.runs.models import (
     ACTIVE_STATUSES,
+    CANCELED,
+    DEMO_MODE,
     DONE,
     ERROR,
+    LIVE_MODE,
     PREPARING_SAMPLE,
     QUEUED,
+    RUN_MODES,
     RUNNING,
     TERMINAL_STATUSES,
     Run,
@@ -16,6 +20,8 @@ from tinvest.runs.store import FileRunStore, RunStore, runs_dir
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "CANCELED",
+    "DEMO_MODE",
     "DONE",
     "ERROR",
     "PREPARING_SAMPLE",
@@ -23,6 +29,8 @@ __all__ = [
     "RUNNING",
     "TERMINAL_STATUSES",
     "FileRunStore",
+    "LIVE_MODE",
+    "RUN_MODES",
     "Run",
     "RunManager",
     "RunService",

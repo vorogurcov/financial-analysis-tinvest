@@ -10,7 +10,8 @@ tests can pass a fake and the TUI can later pass the same in-process runner.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -20,12 +21,15 @@ import traceback
 from typing import Any
 from uuid import uuid4
 
+from tinvest.common.cancel import CancelToken, RunCancelled, cancel_scope
 from tinvest.common.paths import project_root
 from tinvest.runs.metadata import GitInfo, read_git_info
 from tinvest.runs.models import (
     ACTIVE_STATUSES,
+    CANCELED,
     DONE,
     ERROR,
+    LIVE_MODE,
     PREPARING_SAMPLE,
     QUEUED,
     Run,
@@ -39,24 +43,41 @@ RunnerFn = Callable[..., dict[str, Any]]
 
 
 class RunService:
-    """Single-flight runs with persistence, history and recovery."""
+    """Single-flight runs with persistence, history and recovery.
+
+    ``runners`` maps a run mode (``live``/``demo``) to its executor. The legacy
+    ``runner=`` argument still works and is registered under ``mode``.
+    """
 
     def __init__(
         self,
         store: RunStore,
-        runner: RunnerFn,
+        runner: RunnerFn | None = None,
         *,
+        runners: Mapping[str, RunnerFn] | None = None,
+        mode: str = LIVE_MODE,
         root: Path | None = None,
         git_reader: Callable[[Path], GitInfo] = read_git_info,
     ) -> None:
+        if runner is not None and runners is not None:
+            raise TypeError("Pass either runner= or runners=, not both")
+        if runners is None:
+            if runner is None:
+                raise TypeError("RunService requires runner= or runners=")
+            runners = {mode: runner}
+        if not runners:
+            raise ValueError("RunService needs at least one runner")
         self._store = store
-        self._runner = runner
+        self._runners: dict[str, RunnerFn] = dict(runners)
+        self._mode = mode
         self._root = Path(root) if root is not None else project_root()
         self._git_reader = git_reader
         self._host = socket.gethostname()
         self._lock = threading.Lock()
         self._active_id: str | None = None
         self._cache: dict[str, Run] = {}
+        self._tokens: dict[str, CancelToken] = {}
+        self._cancelling: set[str] = set()
 
     def start(
         self,
@@ -65,7 +86,14 @@ class RunService:
         token: str,
         params: dict[str, Any],
         sample: dict[str, Any] | None,
+        mode: str | None = None,
     ) -> Run:
+        selected = mode or self._mode
+        if selected not in self._runners:
+            raise ValueError(
+                f"Run mode {selected!r} is not configured; available: "
+                f"{', '.join(sorted(self._runners))}"
+            )
         with self._lock:
             active = self._active()
             if active is not None:
@@ -80,6 +108,7 @@ class RunService:
                 updated_at=now,
                 params=dict(params or {}),
                 sample=dict(sample) if sample is not None else None,
+                mode=selected,
                 git_branch=git.branch,
                 git_commit=git.commit,
                 git_dirty=git.dirty,
@@ -91,6 +120,8 @@ class RunService:
             self._store.save(run)
             self._cache[run.id] = run
             self._active_id = run.id
+            cancel = CancelToken()
+            self._tokens[run.id] = cancel
 
         thread = threading.Thread(
             target=self._execute,
@@ -100,6 +131,7 @@ class RunService:
                 "token": token,
                 "params": run.params,
                 "sample": run.sample,
+                "cancel": cancel,
             },
             daemon=True,
             name=f"tinvest-run-{run.id[:8]}",
@@ -148,6 +180,26 @@ class RunService:
     def active(self) -> Run | None:
         with self._lock:
             return self._active()
+
+    def cancel(self, run_id: str) -> bool:
+        """Ask the runner of ``run_id`` to stop at its next checkpoint.
+
+        Returns ``False`` when the run is not the active one (already finished,
+        unknown, or owned by another process). The thread is never killed.
+        """
+        with self._lock:
+            if run_id != self._active_id:
+                return False
+            token = self._tokens.get(run_id)
+            if token is None:
+                return False
+            token.cancel()
+            self._cancelling.add(run_id)
+            return True
+
+    def is_cancelling(self, run_id: str) -> bool:
+        with self._lock:
+            return run_id in self._cancelling
 
     def recover(self) -> int:
         """Close runs left behind by a process that is no longer alive."""
@@ -203,23 +255,45 @@ class RunService:
         token: str,
         params: dict[str, Any],
         sample: dict[str, Any] | None,
+        cancel: CancelToken,
     ) -> None:
+        runner = self._runner_for(run_id)
+        if runner is None:  # pragma: no cover - guarded by start()
+            self._fail(run_id, RuntimeError("Runner disappeared"))
+            return
         self._update(run_id, status=PREPARING_SAMPLE, started_at=utc_now())
         try:
-            result = self._runner(
-                experiment=experiment,
-                token=token,
-                params=params,
-                sample=sample,
-                on_phase=lambda phase: self._set_status(run_id, phase),
-            )
+            with cancel_scope(cancel):
+                result = _invoke_runner(
+                    runner,
+                    experiment=experiment,
+                    token=token,
+                    params=params,
+                    sample=sample,
+                    cancel=cancel,
+                    on_phase=lambda phase: self._set_status(run_id, phase),
+                )
             self._finish(run_id, result)
+        except RunCancelled:
+            self._mark_canceled(run_id)
         except Exception as exc:  # noqa: BLE001 — surface any failure to the UI
-            self._fail(run_id, exc)
+            if cancel.cancelled:
+                self._mark_canceled(run_id)
+            else:
+                self._fail(run_id, exc)
         finally:
             with self._lock:
+                self._tokens.pop(run_id, None)
+                self._cancelling.discard(run_id)
                 if self._active_id == run_id:
                     self._active_id = None
+
+    def _runner_for(self, run_id: str) -> RunnerFn | None:
+        with self._lock:
+            run = self._cache.get(run_id)
+        if run is None:
+            return None
+        return self._runners.get(run.mode)
 
     def _set_status(self, run_id: str, status: str) -> None:
         with self._lock:
@@ -264,6 +338,19 @@ class RunService:
             run.updated_at = now
             self._persist(run)
 
+    def _mark_canceled(self, run_id: str) -> None:
+        with self._lock:
+            run = self._cache.get(run_id)
+            if run is None:
+                return
+            now = utc_now()
+            run.status = CANCELED
+            run.message = "Отменено пользователем"
+            run.error = None
+            run.finished_at = now
+            run.updated_at = now
+            self._persist(run)
+
     def _fail(self, run_id: str, exc: Exception) -> None:
         with self._lock:
             run = self._cache.get(run_id)
@@ -291,6 +378,24 @@ class RunService:
         if run.owner_pid == os.getpid():
             return run.id == self._active_id
         return _pid_alive(run.owner_pid)
+
+
+def _invoke_runner(runner: RunnerFn, **kwargs: Any) -> dict[str, Any]:
+    """Call a runner, passing ``cancel`` only when its signature accepts it.
+
+    Keeps third-party runners written against the pre-cancel signature working
+    while our own runners get the token.
+    """
+    try:
+        parameters = inspect.signature(runner).parameters
+    except (TypeError, ValueError):  # builtins and odd callables
+        return runner(**kwargs)
+    accepts = "cancel" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    if not accepts:
+        kwargs.pop("cancel", None)
+    return runner(**kwargs)
 
 
 def _pid_alive(pid: int) -> bool:

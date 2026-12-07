@@ -1,47 +1,105 @@
-"""Textual application for the research workbench."""
+"""Tinvest TUI: a terminal research chat.
+
+One scrolling transcript, one composer, slash commands. Experiment results are
+inline run cards; chats are named sessions with their own feed and context.
+There is no Workbench, tab bar or separate run viewer.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
+import importlib.metadata
 import logging
+import os
+from pathlib import Path
 import threading
 import time
+from collections import deque
 from typing import Any
 
-from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import (
-    Button,
-    DataTable,
-    Footer,
-    Header,
-    OptionList,
-    RichLog,
-    Static,
-    TabbedContent,
-    TabPane,
-)
-from textual.widgets.option_list import Option
+from textual.screen import ModalScreen
+from textual.widgets import Header, Static
 
 from tinvest.catalog import list_experiments
-from tinvest.runs.models import ERROR, TERMINAL_STATUSES
+from tinvest.common.paths import project_root
+from tinvest.runs.models import ERROR, Run
 from tinvest.runs.service import RunService
-from tinvest.tui.render import render_summary
-from tinvest.tui.widgets.chart_panel import ChartPanel
-from tinvest.tui.widgets.form import ParameterForm
+from tinvest.tui.chats import Chat, ChatController, ChatEntry, ChatStore
+from tinvest.tui.commands.completion import (
+    CompletionResult,
+    apply_completion,
+    complete_line,
+)
+from tinvest.tui.commands.registry import (
+    CommandSyntaxError,
+    ParsedCommand,
+    parse_command,
+    suggest_command,
+)
+from tinvest.tui.controllers.runs import RunController
+from tinvest.tui.controllers.transcript import (
+    SearchHit,
+    command_entry,
+    experiment_entry,
+    message_entry,
+    note_entry,
+    run_entry,
+    search_entries,
+    table_entry,
+)
+from tinvest.tui.design.text import hint_line, mode_label, status_label
+from tinvest.tui.params import (
+    defaults,
+    field_by_name,
+    format_value,
+    params_table_rows,
+    parse_field,
+    sample_field_by_name,
+    split_key,
+    suggest_key,
+)
+from tinvest.tui.settings import OUTPUT_MODES, SettingsStore
+from tinvest.tui.theme import (
+    THEME_CHOICES,
+    display_theme,
+    is_ascii,
+    normalize_theme,
+    resolve_theme,
+    theme_choices,
+)
+from tinvest.tui.widgets.chat_picker import ChatAction, ChatPicker
+from tinvest.tui.widgets.choice_picker import Choice, ChoicePicker
+from tinvest.tui.widgets.composer import Composer
+from tinvest.tui.widgets.confirm import ConfirmScreen
+from tinvest.tui.widgets.experiment_picker import ExperimentPicker
+from tinvest.tui.widgets.help_modal import HelpScreen
+from tinvest.tui.widgets.history_modal import HistoryScreen
+from tinvest.tui.widgets.log_modal import LogScreen
+from tinvest.tui.widgets.param_form import ParamFormScreen
+from tinvest.tui.widgets.run_card import EXPLICIT_CHART_HEIGHT, INLINE_CHART_HEIGHT, RunCard
+from tinvest.tui.widgets.search_modal import SearchScreen
+from tinvest.tui.widgets.settings_modal import SettingsResult, SettingsScreen
+from tinvest.tui.widgets.status_line import StatusLine
+from tinvest.tui.widgets.suggestion_list import SuggestionList
+from tinvest.tui.widgets.transcript import Transcript
+from tinvest.tui.widgets.transcript_entry import (
+    command_widget,
+    experiment_widget,
+    message_widget,
+    note_widget,
+    run_placeholder_widget,
+    table_widget,
+)
 
-_STATUS_LABELS = {
-    "queued": "в очереди",
-    "preparing_sample": "сборка выборки",
-    "running": "расчёт",
-    "done": "готово",
-    "error": "ошибка",
-}
+logger = logging.getLogger(__name__)
+
+DEFAULT_EXPERIMENT = "distribution"
 
 
 class _LogHandler(logging.Handler):
+    """Mirror ``tinvest`` log records into the in-app log buffer."""
+
     def __init__(self, app: "TinvestTui") -> None:
         super().__init__()
         self.app = app
@@ -58,98 +116,57 @@ class _LogHandler(logging.Handler):
 
 
 class TinvestTui(App[None]):
-    """Single-window workbench: experiments, form, summary, charts, history."""
+    """Terminal research chat with chats, commands, runs and cancellation."""
 
-    TITLE = "Tinvest Research Workbench"
-    SUB_TITLE = "TUI"
-    ENABLE_COMMAND_PALETTE = True
+    TITLE = "TINVEST"
+    ENABLE_COMMAND_PALETTE = False
 
     CSS = """
-    #body {
+    Screen {
+        background: $background;
+    }
+    Header {
+        background: $panel;
+    }
+    #transcript {
         height: 1fr;
     }
-    #sidebar {
-        width: 30;
-        border-right: solid $panel;
+    #palette {
+        margin: 0 1;
+    }
+    #composer {
+        margin: 0 1;
+    }
+    #hint {
+        height: 1;
         padding: 0 1;
-    }
-    #experiments {
-        height: 1fr;
-    }
-    #main {
-        width: 1fr;
+        color: $text-muted;
     }
     #status {
-        height: 3;
-        padding: 0 1;
         background: $panel;
-        content-align: left middle;
-    }
-    #tabs {
-        height: 1fr;
-    }
-    #form {
-        height: 1fr;
-        padding: 0 1;
-    }
-    #actions {
-        height: 3;
-        padding: 0 1;
-    }
-    #run {
-        width: 24;
-        margin-right: 1;
-    }
-    #summary-scroll {
-        height: 1fr;
-        padding: 0 1;
-    }
-    #chart-panel {
-        height: 1fr;
-    }
-    #chart-list {
-        width: 34;
-        border-right: solid $panel;
-    }
-    #chart-scroll {
-        width: 1fr;
-        height: 1fr;
-        padding: 0 1;
-    }
-    #history-table {
-        height: 1fr;
-    }
-    #log {
-        height: 9;
-        border-top: solid $panel;
-        padding: 0 1;
-    }
-    .section {
-        margin-top: 1;
-        text-style: bold;
-        color: $accent;
-    }
-    .field-label {
-        margin-top: 1;
-    }
-    .field {
-        margin-bottom: 0;
-    }
-    .hint {
-        color: $text-muted;
     }
     """
 
     BINDINGS = [
-        Binding("r", "run", "Запустить"),
-        Binding("ctrl+r", "run", "Запустить", show=False, priority=True),
-        Binding("f5", "refresh_history", "Обновить историю"),
-        Binding("h", "focus_history", "История"),
-        Binding("]", "next_chart", "Следующий график"),
-        Binding("[", "previous_chart", "Предыдущий график"),
-        Binding("ctrl+l", "clear_log", "Очистить лог"),
-        Binding("q", "quit", "Выход"),
-        Binding("?", "help", "Помощь"),
+        Binding("ctrl+r", "search", "Поиск", show=False, priority=True),
+        Binding("ctrl+c", "interrupt", "Отмена", show=False, priority=True),
+        Binding("ctrl+q", "quit_app", "Выход", show=False, priority=True),
+        Binding("ctrl+l", "redraw", "Перерисовать", show=False, priority=True),
+        Binding("ctrl+o", "toggle_log", "Лог", show=False, priority=True),
+        Binding("f1", "help", "Справка", show=False),
+        Binding("up", "palette_up", "", show=False, priority=True),
+        Binding("down", "palette_down", "", show=False, priority=True),
+        Binding("tab", "complete", "", show=False, priority=True),
+        Binding("escape", "escape", "", show=False, priority=True),
+        Binding("question_mark", "question_help", "", show=False, priority=True),
+        Binding("pageup", "page_up", "", show=False, priority=True),
+        Binding("pagedown", "page_down", "", show=False, priority=True),
+        Binding("n", "search_next", "", show=False, priority=True),
+        Binding("N", "search_previous", "", show=False, priority=True),
+        *[
+            Binding(str(number), f"palette_pick({number - 1})", "", show=False, priority=True)
+            for number in range(1, 10)
+        ],
     ]
 
     def __init__(
@@ -158,338 +175,1295 @@ class TinvestTui(App[None]):
         service: RunService,
         token: str | None = None,
         demo: bool = False,
+        state_dir: Path | str | None = None,
+        chat_id: str | None = None,
         experiments: list[dict[str, Any]] | None = None,
+        ticker_options: list[dict[str, str]] | None = None,
     ) -> None:
         super().__init__()
         self.service = service
         self.token = token
         self.demo = demo
+        self.default_mode = "demo" if demo else "live"
         self.experiments = experiments or list_experiments()
-        self.current_experiment = self.experiments[0]
-        self.current_run = None
-        self._run_id: str | None = None
-        self._busy = False
-        self._started_at: float | None = None
+        self.state_dir = Path(state_dir) if state_dir is not None else project_root() / "data" / "state"
+        self.settings_store = SettingsStore(self.state_dir)
+        self.settings = self.settings_store.load()
+        self.chat_store = ChatStore(self.state_dir / "chats")
+        self.chats = ChatController(self.chat_store)
+        self.initial_chat_id = chat_id
+        self._ticker_options = ticker_options
+        self.run_controller = RunController(
+            service,
+            on_update=self._on_run_update,
+            on_finish=self._on_run_finish,
+        )
         self._poll_timer = None
         self._log_handler: _LogHandler | None = None
+        self._log_lines: deque[str] = deque(maxlen=2000)
+        self._completion: CompletionResult | None = None
+        self._search_hits: list[SearchHit] = []
+        self._forced_charts: set[str] = set()
+        self._search_index = -1
+        self._highlighted_entry: int | None = None
+        self._quit_armed_at = 0.0
+        self._recovered = 0
+
+    # ------------------------------------------------------------------
+    # layout
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        with Horizontal(id="body"):
-            with Vertical(id="sidebar"):
-                yield Static("ЭКСПЕРИМЕНТЫ", classes="section")
-                yield OptionList(id="experiments")
-                yield Static(
-                    "r / Ctrl+R — запустить\n"
-                    "h — история\n"
-                    "[ / ] — графики\n"
-                    "Ctrl+P — команды",
-                    classes="hint",
-                )
-            with Vertical(id="main"):
-                yield Static("", id="status")
-                with TabbedContent(id="tabs"):
-                    with TabPane("Параметры", id="params"):
-                        yield ParameterForm(self.current_experiment, id="form")
-                        with Horizontal(id="actions"):
-                            yield Button("Запустить (r)", id="run", variant="primary")
-                            yield Button("Сбросить", id="reset")
-                    with TabPane("Сводка", id="summary"):
-                        with VerticalScroll(id="summary-scroll"):
-                            yield Static("Сводка появится после завершения прогона.", id="summary-body")
-                    with TabPane("Графики", id="charts"):
-                        yield ChartPanel(id="chart-panel")
-                    with TabPane("История", id="history"):
-                        yield DataTable(id="history-table")
-                yield RichLog(id="log", wrap=True, highlight=True, markup=False)
-        yield Footer()
+        yield Header(show_clock=False)
+        yield Transcript(id="transcript")
+        yield SuggestionList(id="palette")
+        yield Composer(
+            id="composer",
+            placeholder="Введите / для команд; текст без / — заметка в журнал",
+        )
+        yield Static(hint_line(unicode=not is_ascii()), id="hint")
+        yield StatusLine(id="status")
 
-    def on_mount(self) -> None:
-        options = self.query_one("#experiments", OptionList)
-        for index, experiment in enumerate(self.experiments):
-            options.add_option(Option(str(experiment["title"]), id=str(experiment["id"])))
-        options.highlighted = 0
-        table = self.query_one("#history-table", DataTable)
-        table.cursor_type = "row"
-        table.add_columns("ID", "Эксперимент", "Статус", "Создан", "Длительность")
+    async def on_mount(self) -> None:
+        self.theme = resolve_theme(self.settings.theme)
+        self._install_logging()
+        try:
+            self._recovered = self.service.recover()
+        except OSError as exc:
+            self.write_log(f"Не удалось восстановить историю: {exc}")
+        chat = self.chats.open_last(chat_id=self.initial_chat_id or self.settings.last_chat_id)
+        self._remember_chat(chat)
+        await self._after_chat_open(chat, initial=True)
+        self.query_one(Composer).focus()
+        self._update_status()
+
+    def on_unmount(self) -> None:
+        self._stop_polling()
+        try:
+            self.chats.flush()
+        except OSError:
+            pass
+        if self._log_handler is not None:
+            logging.getLogger("tinvest").removeHandler(self._log_handler)
+
+    # ------------------------------------------------------------------
+    # startup / chat lifecycle
+
+    def _install_logging(self) -> None:
         self._log_handler = _LogHandler(self)
         self._log_handler.setFormatter(logging.Formatter("%(message)s"))
         root = logging.getLogger("tinvest")
         root.addHandler(self._log_handler)
         root.setLevel(logging.INFO)
-        try:
-            recovered = self.service.recover()
-        except OSError as exc:
-            self.write_log(f"Не удалось восстановить историю: {exc}")
-        else:
-            if recovered:
-                self.write_log(f"Закрыто прерванных прогонов: {recovered}")
-        self._refresh_history()
-        self._update_status()
-        self.write_log("Готово. Выберите эксперимент и нажмите r.")
 
-    def on_unmount(self) -> None:
-        if self._poll_timer is not None:
-            self._poll_timer.stop()
-        if self._log_handler is not None:
-            logging.getLogger("tinvest").removeHandler(self._log_handler)
+    def _remember_chat(self, chat: Chat) -> None:
+        self.settings.last_chat_id = chat.id
+        try:
+            self.settings_store.save(self.settings)
+        except OSError:
+            pass
+        composer = self.query_one(Composer)
+        composer.set_history(chat.command_history)
+        composer.value = ""
+
+    def _bootstrap_chat(self, chat: Chat) -> None:
+        known = {str(experiment["id"]) for experiment in self.experiments}
+        if chat.experiment_id not in known:
+            chat.experiment_id = DEFAULT_EXPERIMENT if DEFAULT_EXPERIMENT in known else next(iter(known), DEFAULT_EXPERIMENT)
+        sample_defaults, param_defaults = defaults(chat.experiment_id)
+        chat.sample = {**sample_defaults, **{key: value for key, value in chat.sample.items() if key in sample_defaults}}
+        chat.params = {**param_defaults, **{key: value for key, value in chat.params.items() if key in param_defaults}}
+        self.chats.touch()
+
+    async def _after_chat_open(self, chat: Chat, *, initial: bool = False) -> None:
+        self._bootstrap_chat(chat)
+        self._remember_chat(chat)
+        await self._rebuild_transcript()
+        if not chat.entries:
+            await self._welcome(chat)
+        if initial and self._recovered:
+            await self._message("info", f"Закрыто прерванных прогонов: {self._recovered}.")
+        self._update_status()
+
+    async def _welcome(self, chat: Chat) -> None:
+        await self._message("info", f"Tinvest TUI · чат «{chat.name}»")
+        await self._message(
+            "info",
+            "Строка без «/» — заметка в журнал. /help — команды. "
+            "/experiment — выбрать эксперимент. /run — запустить. /demo — синтетика.",
+        )
 
     # ------------------------------------------------------------------
-    # events
+    # transcript rendering
 
-    async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_list.id != "experiments":
+    @property
+    def transcript(self) -> Transcript:
+        return self.query_one(Transcript)
+
+    def _widget_for(self, entry: ChatEntry, index: int) -> Any:
+        if entry.kind == "command":
+            return command_widget(entry, index)
+        if entry.kind == "note":
+            return note_widget(entry, index)
+        if entry.kind in {"info", "warn", "error"}:
+            return message_widget(entry, index)
+        if entry.kind == "table":
+            return table_widget(entry, index)
+        if entry.kind == "experiment":
+            return experiment_widget(entry, index)
+        if entry.kind == "run":
+            run = self.service.get(entry.run_id) if entry.run_id else None
+            if run is None:
+                return run_placeholder_widget(entry, index)
+            # `/charts` is a session-level "show this run expanded" action, not
+            # a persisted preference: choosing data in /settings hides charts
+            # even if they were opened explicitly earlier.
+            explicit = run.id in self._forced_charts
+            return RunCard(
+                run,
+                output_mode=self.settings.output_mode,
+                force_charts=explicit,
+                chart_height=EXPLICIT_CHART_HEIGHT if explicit else INLINE_CHART_HEIGHT,
+                entry_index=index,
+            )
+        return message_widget(entry, index)
+
+    async def _rebuild_transcript(self) -> None:
+        chat = self.chats.current
+        if chat is None:
+            return
+        widgets = [self._widget_for(entry, index) for index, entry in enumerate(chat.entries)]
+        await self.transcript.rebuild(widgets)
+        self._highlighted_entry = None
+
+    async def _add_entry(self, entry: ChatEntry) -> int:
+        chat = self.chats.current
+        if chat is None:
+            return -1
+        index = len(chat.entries)
+        self.chats.add(entry)
+        widget = self._widget_for(entry, index)
+        await self.transcript.append(widget)
+        self._update_status()
+        return index
+
+    async def _message(self, kind: str, text: str) -> None:
+        await self._add_entry(message_entry(kind, text))
+
+    def queue_message(self, kind: str, text: str) -> None:
+        """Add a message from a synchronous action handler."""
+        self.run_worker(self._message(kind, text), group="ui", exclusive=False)
+
+    # ------------------------------------------------------------------
+    # input events
+
+    def on_input_changed(self, event: Any) -> None:
+        if getattr(event.input, "id", None) != "composer":
+            return
+        self._refresh_palette(event.value)
+        self.query_one(Composer).reset_history_cursor()
+
+    async def on_input_submitted(self, event: Any) -> None:
+        if getattr(event.input, "id", None) != "composer":
             return
         event.stop()
-        experiment = self._experiment_by_id(event.option.id)
-        if experiment is not None:
-            await self._select_experiment(experiment)
-
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "run":
-            self.action_run()
-        elif event.button.id == "reset":
-            await self._reset_form()
-
-    async def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id != "history-table":
+        raw = event.value.strip()
+        event.input.value = ""
+        if not raw:
+            self._hide_palette()
             return
-        run_id = str(event.row_key.value)
-        await self._open_run(run_id)
+        line = self._submit_line(raw)
+        self._hide_palette()
+        if not line or line == "/":
+            return
+        await self._execute_line(line)
 
-    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
-        del event
-        if self.query_one(TabbedContent).active == "history":
-            self._refresh_history()
+    def _submit_line(self, line: str) -> str:
+        """Complete the highlighted palette row when the user presses Enter.
+
+        A bare ``/`` or a trailing space is treated as "show me options", not as
+        "run the first one"; otherwise Enter confirms what the palette shows.
+        """
+        if not self._palette_visible() or self._completion is None:
+            return line
+        palette = self.safe_query(SuggestionList)
+        suggestion = palette.current() if palette is not None else None
+        if suggestion is None:
+            return line
+        query = line[self._completion.start :].strip()
+        if not query:
+            return line
+        if query == suggestion.value.strip():
+            return line
+        # Only expand a genuine prefix. Free-form arguments (/set horizon 10)
+        # must not be silently replaced by an unrelated completion row.
+        if not suggestion.value.lower().startswith(query.lower()):
+            return line
+        return apply_completion(line, suggestion, self._completion.start).strip()
+
+    async def _execute_line(self, line: str) -> None:
+        if not line.startswith("/"):
+            await self._add_entry(note_entry(line))
+            return
+        try:
+            parsed = parse_command(line)
+        except CommandSyntaxError as exc:
+            await self._message("error", f"Синтаксис команды: {exc}")
+            return
+        await self._add_entry(command_entry(parsed.raw))
+        chat = self.chats.current
+        if chat is not None:
+            self.chats.remember_command(parsed.raw)
+            composer = self.query_one(Composer)
+        composer.set_history(chat.command_history)
+        composer.value = ""
+        if parsed.command is None:
+            message = f"Неизвестная команда: /{parsed.name}"
+            suggestion = suggest_command(parsed.name)
+            if suggestion:
+                message += f"\nВозможно, вы имели в виду {suggestion}."
+            message += "\nВведите /help."
+            await self._message("error", message)
+            return
+        handler = getattr(self, parsed.command.handler or f"cmd_{parsed.command.name}", None)
+        if handler is None:  # pragma: no cover - registry consistency guard
+            await self._message("error", f"У команды /{parsed.command.name} нет обработчика.")
+            return
+        try:
+            result = handler(parsed)
+            if hasattr(result, "__await__"):
+                await result
+        except Exception as exc:  # noqa: BLE001 — a command must not kill the app
+            logger.exception("Command /%s failed", parsed.command.name)
+            await self._message("error", f"Команда /{parsed.command.name} не выполнена: {exc}")
 
     # ------------------------------------------------------------------
-    # actions
+    # palette and completion
 
-    def action_run(self) -> None:
-        if self._busy:
-            self.notify("Уже выполняется прогон. Дождитесь завершения.", severity="warning")
+    def _refresh_palette(self, text: str) -> None:
+        palette = self.safe_query(SuggestionList)
+        if palette is None or not text.startswith("/"):
+            self._hide_palette()
             return
-        if not self.demo and not self.token:
-            self.notify(
-                "TINVEST_TOKEN не задан. Добавьте его в src/backend/.env или запустите --demo.",
-                severity="error",
-                timeout=10,
-            )
+        runs: list[Any] = []
+        charts: list[dict[str, Any]] = []
+        head = text.strip().split(" ", 1)[0].lstrip("/")
+        if head in {"open", "clone", "summary", "charts", "history"}:
+            try:
+                runs = self.service.list(limit=50)
+            except OSError:
+                runs = []
+            if head == "charts":
+                last = self.run_controller.last()
+                charts = last.charts if last is not None else []
+        result = complete_line(
+            text,
+            experiments=self.experiments,
+            experiment_id=(self.chats.current.experiment_id if self.chats.current else DEFAULT_EXPERIMENT),
+            runs=runs,
+            charts=charts,
+        )
+        if result is None or not result.items:
+            self._hide_palette()
             return
-        form = self.query_one(ParameterForm)
-        sample, params, errors = form.values()
-        if errors:
-            self.notify("\n".join(errors), severity="error", timeout=10)
+        self._completion = result
+        palette.set_items(result.items)
+        palette.display = True
+
+    def _hide_palette(self) -> None:
+        palette = self.safe_query(SuggestionList)
+        if palette is not None:
+            palette.clear()
+        self._completion = None
+
+    def _palette_visible(self) -> bool:
+        palette = self.safe_query(SuggestionList)
+        return bool(palette is not None and palette.visible)
+
+    def _composer_focused(self) -> bool:
+        composer = self.safe_query(Composer)
+        return bool(composer is not None and composer.has_focus)
+
+    def _modal_open(self) -> bool:
+        try:
+            return isinstance(self.screen, ModalScreen)
+        except Exception:  # noqa: BLE001 — before the screen stack exists
+            return False
+
+    def check_action(self, action: str, parameters: Any) -> bool | None:
+        # A modal owns its own keys: never let a composer binding steal Escape
+        # or arrows from it.
+        if self._modal_open() and action in {
+            "palette_up",
+            "palette_down",
+            "complete",
+            "escape",
+            "question_help",
+            "palette_pick",
+            "search_next",
+            "search_previous",
+            "page_up",
+            "page_down",
+        }:
+            return False
+        if action in {"palette_up", "palette_down"}:
+            return self._palette_visible() or self._composer_focused()
+        if action == "complete":
+            return self._composer_focused()
+        if action == "escape":
+            return self._palette_visible() or self._composer_focused()
+        if action == "question_help":
+            composer = self.safe_query(Composer)
+            return bool(composer is not None and composer.has_focus and not composer.value)
+        if action == "palette_pick":
+            return self._palette_visible()
+        if action in {"search_next", "search_previous"}:
+            return bool(self._search_hits) and not self._composer_focused()
+        if action in {"page_up", "page_down"}:
+            return self._composer_focused()
+        if action == "search":
+            return not self._modal_open()
+        if action == "interrupt":
+            # In a modal with no run, Ctrl+C should reach the input (copy/close).
+            return not (self._modal_open() and not self.run_controller.is_active)
+        return True
+
+    def action_palette_up(self) -> None:
+        palette = self.safe_query(SuggestionList)
+        if palette is not None and palette.visible:
+            palette.move(-1)
             return
-        if sample.get("refresh"):
-            self.notify(
-                "refresh=true: свечи будут обновлены через T-Invest API, это может занять время.",
-                severity="warning",
-                timeout=8,
-            )
-        self._busy = True
-        self._started_at = time.monotonic()
-        self._set_status("queued")
-        self.write_log(f"Запуск {self.current_experiment['title']}…")
-        self._start_run_worker(sample, params)
+        composer = self.query_one(Composer)
+        if not composer.value and composer.history_previous():
+            self._refresh_palette(composer.value)
 
-    async def action_reset(self) -> None:
-        await self._reset_form()
-        self.notify("Параметры сброшены.")
+    def action_palette_down(self) -> None:
+        palette = self.safe_query(SuggestionList)
+        if palette is not None and palette.visible:
+            palette.move(1)
+            return
+        composer = self.query_one(Composer)
+        if not composer.value and composer.history_next():
+            self._refresh_palette(composer.value)
 
-    def action_refresh_history(self) -> None:
-        self._refresh_history()
-        self.notify("История обновлена.")
+    def action_complete(self) -> None:
+        composer = self.query_one(Composer)
+        palette = self.safe_query(SuggestionList)
+        if self._completion is None or palette is None or not palette.visible:
+            self._refresh_palette(composer.value)
+            palette = self.safe_query(SuggestionList)
+            if self._completion is None or palette is None or not palette.visible:
+                return
+        suggestion = palette.current()
+        if suggestion is None or self._completion is None:
+            return
+        new_line = apply_completion(composer.value, suggestion, self._completion.start)
+        composer.value = new_line
+        composer.cursor_position = len(new_line)
+        composer.reset_history_cursor()
+        self._refresh_palette(new_line)
 
-    def action_focus_history(self) -> None:
-        tabs = self.query_one(TabbedContent)
-        tabs.active = "history"
-        self.query_one("#history-table", DataTable).focus()
-        self._refresh_history()
+    def handle_composer_digit(self, character: str) -> bool:
+        """Quick-select a palette row by digit; called from the composer."""
+        if not character.isdigit() or character == "0" or not self._palette_visible():
+            return False
+        palette = self.safe_query(SuggestionList)
+        index = int(character) - 1
+        if palette is None or index >= len(palette.items):
+            return False
+        self.action_palette_pick(index)
+        return True
 
-    def action_next_chart(self) -> None:
-        self.query_one(ChartPanel).next_chart()
+    def action_palette_pick(self, index: int) -> None:
+        palette = self.safe_query(SuggestionList)
+        if palette is None or not palette.visible or index >= len(palette.items):
+            return
+        palette.index = index
+        self.action_complete()
 
-    def action_previous_chart(self) -> None:
-        self.query_one(ChartPanel).previous_chart()
+    def action_escape(self) -> None:
+        if self._palette_visible():
+            self._hide_palette()
+            return
+        composer = self.safe_query(Composer)
+        if composer is not None and composer.value:
+            composer.value = ""
+            composer.reset_history_cursor()
 
-    def action_clear_log(self) -> None:
-        self.query_one("#log", RichLog).clear()
+    # ------------------------------------------------------------------
+    # global keys
+
+    def action_search(self) -> None:
+        self.push_screen(SearchScreen(self._searcher), self._on_search_result)
+
+    def _searcher(self, query: str) -> list[SearchHit]:
+        chat = self.chats.current
+        if chat is None:
+            return []
+        runs: dict[str, Run] = {}
+        for entry in chat.entries:
+            if entry.kind == "run" and entry.run_id and entry.run_id not in runs:
+                run = self.service.get(entry.run_id)
+                if run is not None:
+                    runs[entry.run_id] = run
+        hits = search_entries(chat, query, runs=runs)
+        self._search_hits = hits
+        return hits
+
+    async def _on_search_result(self, hit: SearchHit | None) -> None:
+        composer = self.query_one(Composer)
+        if hit is None:
+            composer.focus()
+            return
+        if hit.index < 0:
+            command_index = -1 - hit.index
+            chat = self.chats.current
+            if chat is not None and 0 <= command_index < len(chat.command_history):
+                composer.value = chat.command_history[command_index]
+                composer.cursor_position = len(composer.value)
+                composer.focus()
+            return
+        self._search_index = self._search_hits.index(hit) if hit in self._search_hits else -1
+        self._jump_to_hit(hit)
+        self.transcript.focus()
+
+    def _jump_to_hit(self, hit: SearchHit) -> None:
+        if hit.index < 0:
+            return
+        transcript = self.query_one(Transcript)
+        if self._highlighted_entry is not None:
+            for child in transcript.children:
+                if getattr(child, "entry_index", None) == self._highlighted_entry:
+                    child.remove_class("search-hit")
+        widget = transcript.scroll_to_entry(hit.index)
+        if widget is not None:
+            widget.add_class("search-hit")
+            self._highlighted_entry = hit.index
+
+    def action_search_next(self) -> None:
+        self._cycle_search(1)
+
+    def action_search_previous(self) -> None:
+        self._cycle_search(-1)
+
+    def _cycle_search(self, delta: int) -> None:
+        if not self._search_hits:
+            return
+        self._search_index = (self._search_index + delta) % len(self._search_hits)
+        hit = self._search_hits[self._search_index]
+        if hit.index < 0:
+            chat = self.chats.current
+            command_index = -1 - hit.index
+            if chat is not None and 0 <= command_index < len(chat.command_history):
+                self.queue_message("info", f"История команд: {chat.command_history[command_index]}")
+            return
+        self._jump_to_hit(hit)
+
+    def action_toggle_log(self) -> None:
+        if isinstance(self.screen, LogScreen):
+            self.screen.dismiss(None)
+            return
+        self.push_screen(LogScreen(list(self._log_lines)), self._refocus)
+
+    def action_redraw(self) -> None:
+        self.refresh()
+
+    def action_page_up(self) -> None:
+        self.transcript.action_page_up()
+
+    def action_page_down(self) -> None:
+        self.transcript.action_page_down()
 
     def action_help(self) -> None:
-        self.notify(
-            "r — запуск · h — история · F5 — обновить · Ctrl+L — очистить лог · q — выход",
-            title="Клавиши",
-            timeout=8,
+        self.push_screen(HelpScreen(), self._refocus)
+
+    def action_question_help(self) -> None:
+        self.action_help()
+
+    def action_interrupt(self) -> None:
+        if self.run_controller.is_active:
+            if self.run_controller.cancel_requested:
+                self.queue_message("warn", "Отмена уже запрошена; прогон остановится после текущего шага.")
+                return
+            if self.run_controller.cancel():
+                self._mark_cancelling()
+                return
+        composer = self.safe_query(Composer)
+        if composer is not None and composer.value:
+            composer.value = ""
+            composer.reset_history_cursor()
+            self._hide_palette()
+            return
+        now = time.monotonic()
+        if now - self._quit_armed_at <= 2.0:
+            self.exit()
+            return
+        self._quit_armed_at = now
+        self.queue_message("warn", "Нажмите Ctrl+C ещё раз в течение 2 секунд, чтобы выйти.")
+
+    def action_quit_app(self) -> None:
+        self._confirm_exit()
+
+    def _confirm_exit(self) -> None:
+        run = self.run_controller.active()
+        if run is None:
+            self.chats.flush()
+            self.exit()
+            return
+        self.push_screen(
+            ConfirmScreen(
+                f"Выйти? Прогон #{run.id[:8]} будет помечен прерванным при следующем запуске.",
+                confirm_label="Выйти",
+            ),
+            self._on_exit_confirmed,
         )
+
+    def _on_exit_confirmed(self, confirmed: bool | None) -> None:
+        if confirmed:
+            self.chats.flush()
+            self.exit()
 
     # ------------------------------------------------------------------
     # run lifecycle
 
-    @work(thread=True, exclusive=True, group="run")
-    def _start_run_worker(self, sample: dict[str, Any], params: dict[str, Any]) -> None:
-        try:
-            run = self.service.start(
-                experiment=str(self.current_experiment["id"]),
-                token=self.token or "",
-                params=params,
-                sample=sample,
-            )
-        except Exception as exc:  # noqa: BLE001 — show the backend error in the UI
-            self.call_from_thread(self._run_start_failed, str(exc))
-            return
-        self.call_from_thread(self._run_started, run.id)
+    def _card_for(self, run_id: str) -> RunCard | None:
+        for card in self.query_one(Transcript).cards():
+            if card.run.id == run_id:
+                return card
+        return None
 
-    def _run_started(self, run_id: str) -> None:
-        self._run_id = run_id
-        self._set_status("queued")
-        self.write_log(f"Прогон #{run_id[:8]} создан.")
-        if self._poll_timer is not None:
-            self._poll_timer.stop()
-        self._poll_timer = self.set_interval(0.3, self._poll_run)
-
-    def _run_start_failed(self, error: str) -> None:
-        self._busy = False
-        self._started_at = None
-        self._set_status("error")
-        self.notify(error, severity="error", timeout=10)
-        self.write_log(f"Ошибка запуска: {error}")
-
-    def _poll_run(self) -> None:
-        if self._run_id is None:
-            return
-        run = self.service.get(self._run_id)
-        if run is None:
-            return
-        self._set_status(run.status)
-        if run.status not in TERMINAL_STATUSES:
-            return
-        if self._poll_timer is not None:
-            self._poll_timer.stop()
-        self._run_id = None
-        self._busy = False
-        self._started_at = None
-        self.current_run = run
-        self._show_run(run)
-        self._refresh_history()
-        if run.status == ERROR:
-            self.notify("Прогон завершился с ошибкой. Подробности — в сводке и логе.", severity="error", timeout=10)
-            self.write_log(run.error or "Неизвестная ошибка")
-        else:
-            self.notify(f"Прогон #{run.id[:8]} готов.", timeout=4)
-
-    def _show_run(self, run: Any) -> None:
-        summary_body = self.query_one("#summary-body", Static)
-        width = summary_body.size.width or 100
-        message = run.message
-        if run.status == ERROR and run.error:
-            first_line = run.error.splitlines()[0]
-            message = f"Прогон завершился с ошибкой: {first_line}"
-        summary_body.update(render_summary(run.summary, message=message, width=width))
-        self.query_one(ChartPanel).set_charts(run.charts)
-        self._update_status(run=run)
-        tabs = self.query_one(TabbedContent)
-        if run.status == ERROR:
-            tabs.active = "summary"
-        elif run.summary is not None or run.charts:
-            tabs.active = "summary"
-
-    # ------------------------------------------------------------------
-    # history / form
-
-    def _refresh_history(self) -> None:
-        table = self.query_one("#history-table", DataTable)
-        table.clear()
-        try:
-            runs = self.service.list(limit=100)
-        except Exception as exc:  # noqa: BLE001 — history failure must not kill the UI
-            self.write_log(f"Не удалось прочитать историю: {exc}")
-            return
-        for run in runs:
-            duration = "—"
-            if run.started_at is not None:
-                finished = run.finished_at or datetime.now(run.started_at.tzinfo)
-                seconds = max(0, int((finished - run.started_at).total_seconds()))
-                duration = f"{seconds // 60:02d}:{seconds % 60:02d}"
-            created = run.created_at.astimezone().strftime("%d.%m %H:%M")
-            table.add_row(
-                run.id[:8],
-                self._experiment_title(run.experiment),
-                _STATUS_LABELS.get(run.status, run.status),
-                created,
-                duration,
-                key=run.id,
-            )
-
-    async def _open_run(self, run_id: str) -> None:
-        run = self.service.get(run_id)
-        if run is None:
-            self.notify("Прогон не найден.", severity="error")
-            return
-        experiment = self._experiment_by_id(run.experiment)
-        if experiment is None:
-            self.notify(f"Неизвестный эксперимент: {run.experiment}", severity="error")
-            return
-        await self._select_experiment(experiment)
-        form = self.query_one(ParameterForm)
-        await form.apply_values(sample=run.sample, params=run.params)
-        self.current_run = run
-        self._show_run(run)
-        self.notify(f"Открыт прогон #{run.id[:8]}.")
-
-    async def _select_experiment(self, experiment: dict[str, Any]) -> None:
-        self.current_experiment = experiment
-        form = self.query_one(ParameterForm)
-        await form.set_experiment(experiment)
-        options = self.query_one("#experiments", OptionList)
-        for index, item in enumerate(self.experiments):
-            if item["id"] == experiment["id"]:
-                options.highlighted = index
-                break
-        self.query_one(ChartPanel).set_charts([])
-        self.query_one("#summary-body", Static).update("Сводка появится после завершения прогона.")
+    def _on_run_update(self, run: Run) -> None:
+        card = self._card_for(run.id)
+        if card is not None:
+            card.set_run(run)
+            card.cancel_requested = self.run_controller.cancel_requested
+            card.refresh_render()
         self._update_status()
 
-    async def _reset_form(self) -> None:
-        form = self.query_one(ParameterForm)
-        await form.set_experiment(self.current_experiment)
+    def _on_run_finish(self, run: Run) -> None:
+        self._stop_polling()
+        card = self._card_for(run.id)
+        if card is not None:
+            card.set_run(run)
+            card.cancel_requested = False
+            card.refresh_render()
+        chat = self.chats.current
+        if chat is not None:
+            self.chats.touch()
+        self._update_status()
+        if run.status == ERROR:
+            first_line = (run.error or "").strip().splitlines()
+            logger.info("Run %s failed: %s", run.id[:8], first_line[0] if first_line else "unknown")
+
+    def _start_polling(self) -> None:
+        if self._poll_timer is None:
+            self._poll_timer = self.set_interval(0.3, self._poll_tick)
+
+    def _stop_polling(self) -> None:
+        if self._poll_timer is not None:
+            self._poll_timer.stop()
+            self._poll_timer = None
+
+    def _poll_tick(self) -> None:
+        try:
+            run = self.run_controller.poll()
+        except Exception as exc:  # noqa: BLE001 — a read error must not kill the UI
+            self._stop_polling()
+            logger.exception("Failed to poll the active run")
+            self.queue_message("error", f"Не удалось прочитать статус прогона: {exc}")
+            return
+        if run is None and not self.run_controller.is_active:
+            self._stop_polling()
+        self._update_status()
+
+    def on_transcript_scroll(self) -> None:
+        self._update_status()
+
+    def _mark_cancelling(self) -> None:
+        card = self._card_for(self.run_controller.active_id or "")
+        if card is not None:
+            card.cancel_requested = True
+            card.refresh_render()
+        self._update_status()
+        self.queue_message("info", "Останавливаю после текущего шага…")
 
     # ------------------------------------------------------------------
-    # status / log
+    # status
 
-    def _set_status(self, phase: str | None = None) -> None:
-        self._update_status(phase=phase)
+    def _update_status(self) -> None:
+        status = self.safe_query(StatusLine)
+        chat = self.chats.current
+        if status is None or chat is None:
+            return
+        run = self.run_controller.active()
+        transcript = self.safe_query(Transcript)
+        status.set_state(
+            chat=chat.name,
+            experiment=chat.experiment_id,
+            run=run,
+            output_mode=self.settings.output_mode,
+            theme=display_theme(self.theme),
+            cancelling=self.run_controller.cancel_requested,
+            new_entries=bool(transcript is not None and not transcript.at_bottom),
+        )
+        self.sub_title = f"{chat.name} · {mode_label(self.run_controller.active().mode if run else self.default_mode)} · {self.settings.output_mode}"
 
-    def _update_status(self, *, phase: str | None = None, run: Any = None) -> None:
-        mode = "demo" if self.demo else ("embedded" if self.token else "нет токена")
-        parts = [f"Режим: {mode}", f"Эксперимент: {self.current_experiment['title']}"]
-        if run is not None:
-            parts.append(f"Прогон: {_STATUS_LABELS.get(run.status, run.status)}")
-            if run.finished_at is not None and run.started_at is not None:
-                seconds = int((run.finished_at - run.started_at).total_seconds())
-                parts.append(f"{seconds // 60:02d}:{seconds % 60:02d}")
-        elif phase is not None:
-            parts.append(f"Прогон: {_STATUS_LABELS.get(phase, phase)}")
-            if self._started_at is not None:
-                seconds = int(time.monotonic() - self._started_at)
-                parts.append(f"{seconds // 60:02d}:{seconds % 60:02d}")
-        elif self.current_run is not None:
-            parts.append(f"Последний: {_STATUS_LABELS.get(self.current_run.status, self.current_run.status)}")
-        self.query_one("#status", Static).update("  ·  ".join(parts))
+    def safe_query(self, selector: Any) -> Any:
+        try:
+            return self.query_one(selector)
+        except Exception:  # noqa: BLE001 — called from early lifecycle hooks
+            return None
 
     def write_log(self, message: str) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
-        self.query_one("#log", RichLog).write(f"{stamp}  {message}")
+        stamp = time.strftime("%H:%M:%S")
+        self._log_lines.append(f"{stamp}  {message}")
+
+    def _refocus(self, _result: Any = None) -> None:
+        """Return focus to the composer after a modal closes."""
+        composer = self.safe_query(Composer)
+        if composer is not None:
+            composer.focus()
+
+    # ------------------------------------------------------------------
+    # experiment context
+
+    def _experiment_id(self, name: str) -> str | None:
+        cleaned = name.strip().lower()
+        for experiment in self.experiments:
+            if str(experiment["id"]).lower() == cleaned:
+                return str(experiment["id"])
+        return None
+
+    async def _select_experiment(self, experiment_id: str) -> bool:
+        resolved = self._experiment_id(experiment_id)
+        if resolved is None:
+            await self._message("error", f"Неизвестный эксперимент: {experiment_id}. /experiment — список.")
+            return False
+        chat = self.chats.current
+        if chat is None:
+            return False
+        chat.experiment_id = resolved
+        _sample_defaults, param_defaults = defaults(resolved)
+        chat.params = {**param_defaults, **{key: value for key, value in chat.params.items() if key in param_defaults}}
+        self.chats.touch()
+        await self._add_entry(experiment_entry(resolved, chat.params))
+        self._update_status()
+        return True
+
+    async def _on_experiment_pick(self, experiment_id: str | None) -> None:
+        if experiment_id:
+            await self._select_experiment(experiment_id)
+        self._refocus()
+
+    # ------------------------------------------------------------------
+    # run start
+
+    async def _start_run(self, experiment_id: str, mode: str | None) -> None:
+        if self.run_controller.is_active:
+            await self._message("warn", "Уже выполняется прогон. /stop или дождитесь завершения.")
+            return
+        effective = mode or self.default_mode
+        if effective == "live" and not self.token:
+            await self._message(
+                "error",
+                "TINVEST_TOKEN не задан. Добавьте его в src/backend/.env, "
+                "запустите tinvest-tui --demo или используйте /demo.",
+            )
+            return
+        chat = self.chats.current
+        if chat is None:
+            return
+        params = dict(chat.params)
+        if (
+            experiment_id == "correlation"
+            and params.get("compare")
+            and not str(params.get("ticker") or "").strip()
+        ):
+            await self._message("warn", "Сравнение с рынком включено, но тикер не задан: /params.")
+            return
+        try:
+            run = self.run_controller.start(
+                experiment=experiment_id,
+                token=self.token or "",
+                params=params,
+                sample=dict(chat.sample),
+                mode=effective,
+            )
+        except (RuntimeError, ValueError) as exc:
+            await self._message("error", f"Не удалось запустить: {exc}")
+            return
+        await self._add_entry(run_entry(run.id, run.mode))
+        card = self._card_for(run.id)
+        if card is not None:
+            card.set_run(run)
+        self._start_polling()
+        self._update_status()
+
+    # ------------------------------------------------------------------
+    # chat actions
+
+    def _blocked_by_active(self, action: str) -> bool:
+        if not self.run_controller.is_active:
+            return False
+        self.queue_message(
+            "warn",
+            f"Нельзя {action}, пока идёт прогон. Сначала /stop или дождитесь завершения.",
+        )
+        return True
+
+    def _on_chat_action(self, action: ChatAction | None) -> None:
+        if action is None:
+            self._refocus()
+            return
+        self.run_worker(self._apply_chat_action(action), group="chat", exclusive=False)
+
+    async def _apply_chat_action(self, action: ChatAction) -> None:
+        if action.kind in {"switch", "new"} and self._blocked_by_active("переключить чат"):
+            self._refocus()
+            return
+        if action.kind == "switch" and action.chat_id:
+            chat = self.chats.switch(action.chat_id)
+            if chat is None:
+                await self._message("error", "Чат не найден.")
+                return
+            await self._after_chat_open(chat)
+            await self._message("info", f"Открыт чат «{chat.name}».")
+        elif action.kind == "new":
+            chat = self.chats.create(action.name)
+            await self._after_chat_open(chat)
+            await self._message("info", f"Создан чат «{chat.name}».")
+        elif action.kind == "rename" and action.chat_id and action.name:
+            if self.chats.rename_chat(action.chat_id, action.name):
+                await self._message("info", f"Чат переименован в «{action.name.strip()}».")
+                self._update_status()
+            else:
+                await self._message("error", "Не удалось переименовать чат.")
+        elif action.kind == "delete" and action.chat_id:
+            if action.chat_id == (self.chats.current.id if self.chats.current else None):
+                await self._message("warn", "Нельзя удалить открытый чат.")
+                return
+            if self.chats.delete(action.chat_id):
+                await self._message("info", "Чат удалён.")
+            else:
+                await self._message("error", "Не удалось удалить чат.")
+        self._refocus()
+
+    # ------------------------------------------------------------------
+    # commands: chats
+
+    async def cmd_new(self, parsed: ParsedCommand) -> None:
+        if self._blocked_by_active("создать новый чат"):
+            return
+        name = " ".join(parsed.args).strip() or None
+        chat = self.chats.create(name)
+        await self._after_chat_open(chat)
+        await self._message("info", f"Создан чат «{chat.name}».")
+
+    async def cmd_chats(self, parsed: ParsedCommand) -> None:
+        del parsed
+        current = self.chats.current
+        self.push_screen(
+            ChatPicker(self.chat_store.list(), current_id=current.id if current else None),
+            self._on_chat_action,
+        )
+
+    async def cmd_rename(self, parsed: ParsedCommand) -> None:
+        name = " ".join(parsed.args).strip()
+        if not name:
+            await self._message("error", "Использование: /rename <name>")
+            return
+        if self.chats.rename(name):
+            self._update_status()
+            await self._message("info", f"Чат переименован в «{name}».")
+        else:
+            await self._message("error", "Не удалось переименовать чат.")
+
+    # ------------------------------------------------------------------
+    # commands: experiments and parameters
+
+    async def cmd_experiment(self, parsed: ParsedCommand) -> None:
+        if parsed.args:
+            await self._select_experiment(parsed.args[0])
+            return
+        current = self.chats.current
+        self.push_screen(
+            ExperimentPicker(
+                self.experiments,
+                current_id=current.experiment_id if current else None,
+            ),
+            self._on_experiment_pick,
+        )
+
+    async def cmd_experiment_shortcut(self, parsed: ParsedCommand) -> None:
+        if parsed.command is None:
+            return
+        await self._select_experiment(parsed.command.name)
+
+    async def cmd_params(self, parsed: ParsedCommand) -> None:
+        chat = self.chats.current
+        if chat is None:
+            return
+        subcommand = parsed.args[0].lower() if parsed.args else ""
+        if subcommand == "show":
+            await self._add_entry(
+                table_entry(
+                    "Параметры",
+                    params_table_rows(chat.experiment_id, chat.sample, chat.params),
+                    headers=("Параметр", "Значение"),
+                )
+            )
+            return
+        if subcommand == "reset":
+            chat.sample, chat.params = defaults(chat.experiment_id)
+            self.chats.touch()
+            await self._message("info", "Параметры сброшены к значениям каталога.")
+            return
+        if subcommand == "set":
+            if len(parsed.args) < 3:
+                await self._message("error", "Использование: /params set <key> <value>")
+                return
+            await self._apply_set(parsed.args[1], " ".join(parsed.args[2:]))
+            return
+        if subcommand and subcommand not in {"show", "reset", "set"}:
+            await self._message("error", "Использование: /params [show|reset|set <key> <value>]")
+            return
+        self.push_screen(
+            ParamFormScreen(
+                chat.experiment_id,
+                chat.sample,
+                chat.params,
+                ticker_options=self._tickers(),
+            ),
+            self._on_params_saved,
+        )
+
+    async def _on_params_saved(
+        self,
+        result: tuple[dict[str, Any], dict[str, Any]] | None,
+    ) -> None:
+        if result is None:
+            self._refocus()
+            return
+        chat = self.chats.current
+        if chat is None:
+            return
+        sample, params = result
+        chat.sample = sample
+        chat.params = params
+        self.chats.touch()
+        await self._message("info", "Параметры обновлены. /run — запустить.")
+        self._refocus()
+
+    async def cmd_set(self, parsed: ParsedCommand) -> None:
+        if len(parsed.args) < 2:
+            await self._message("error", "Использование: /set <key> <value>")
+            return
+        await self._apply_set(parsed.args[0], " ".join(parsed.args[1:]))
+
+    async def _apply_set(self, key: str, raw: str) -> None:
+        chat = self.chats.current
+        if chat is None:
+            return
+        key = key.strip().lower()
+        resolved = split_key(key, chat.experiment_id)
+        if resolved is None:
+            suggestion = suggest_key(key, chat.experiment_id)
+            message = f"Неизвестный параметр: {key}."
+            if suggestion:
+                message += f" Возможно, {suggestion}."
+            await self._message("error", message)
+            return
+        section, name = resolved
+        spec = (
+            sample_field_by_name(name)
+            if section == "sample"
+            else field_by_name(chat.experiment_id, name)
+        )
+        if spec is None:
+            await self._message("error", f"Неизвестный параметр: {key}.")
+            return
+        value, error = parse_field(spec, raw)
+        if error:
+            await self._message("error", error)
+            return
+        target = chat.sample if section == "sample" else chat.params
+        target[name] = value
+        self.chats.touch()
+        await self._message("info", f"{key} = {format_value(value)}")
+
+    # ------------------------------------------------------------------
+    # commands: runs
+
+    async def _resolve_experiment_arg(self, parsed: ParsedCommand) -> str | None:
+        if not parsed.args:
+            return self.chats.current.experiment_id if self.chats.current else None
+        resolved = self._experiment_id(parsed.args[0])
+        if resolved is None:
+            await self._message("error", f"Неизвестный эксперимент: {parsed.args[0]}.")
+            return None
+        if resolved != (self.chats.current.experiment_id if self.chats.current else None):
+            if not await self._select_experiment(resolved):
+                return None
+        return resolved
+
+    async def cmd_run(self, parsed: ParsedCommand) -> None:
+        experiment_id = await self._resolve_experiment_arg(parsed)
+        if experiment_id is not None:
+            await self._start_run(experiment_id, None)
+
+    async def cmd_demo(self, parsed: ParsedCommand) -> None:
+        experiment_id = await self._resolve_experiment_arg(parsed)
+        if experiment_id is not None:
+            await self._start_run(experiment_id, "demo")
+
+    async def cmd_stop(self, parsed: ParsedCommand) -> None:
+        del parsed
+        if not self.run_controller.is_active:
+            await self._message("warn", "Активного прогона нет.")
+            return
+        if self.run_controller.cancel_requested:
+            await self._message("info", "Отмена уже запрошена.")
+            return
+        if self.run_controller.cancel():
+            self._mark_cancelling()
+        else:
+            await self._message("warn", "Не удалось запросить отмену: прогон уже завершается.")
+
+    async def cmd_history(self, parsed: ParsedCommand) -> None:
+        experiment = parsed.flags.get("experiment")
+        status = parsed.flags.get("status")
+        mode = parsed.flags.get("mode")
+        if experiment is True or status is True or mode is True:
+            await self._message(
+                "error",
+                "История: --experiment, --status и --mode требуют значения.",
+            )
+            return
+        experiment_id = None
+        if isinstance(experiment, str):
+            experiment_id = self._experiment_id(experiment)
+            if experiment_id is None:
+                await self._message("error", f"Неизвестный эксперимент: {experiment}.")
+                return
+        status_value = str(status).strip().lower() if isinstance(status, str) else None
+        if status_value is not None and status_value not in {
+            "queued",
+            "preparing_sample",
+            "running",
+            "done",
+            "error",
+            "canceled",
+        }:
+            await self._message("error", f"Неизвестный статус: {status_value}.")
+            return
+        mode_value = str(mode).strip().lower() if isinstance(mode, str) else None
+        if mode_value is not None and mode_value not in {"live", "demo"}:
+            await self._message("error", f"Неизвестный режим: {mode_value}. Доступно: live, demo.")
+            return
+        runs = self.run_controller.history(limit=200, experiment=experiment_id, status=status_value)
+        if mode_value is not None:
+            runs = [run for run in runs if run.mode == mode_value]
+        filters = []
+        if experiment_id:
+            filters.append(f"experiment={experiment_id}")
+        if status_value:
+            filters.append(f"status={status_value}")
+        if mode_value:
+            filters.append(f"mode={mode_value}")
+        self.push_screen(
+            HistoryScreen(
+                runs,
+                filters=" · ".join(filters),
+                experiments={str(item["id"]): str(item["title"]) for item in self.experiments},
+            ),
+            self._on_history_pick,
+        )
+
+    async def _on_history_pick(self, run_id: str | None) -> None:
+        if run_id:
+            run = self.service.get(run_id)
+            if run is None:
+                await self._message("error", "Прогон не найден.")
+                return
+            await self._ensure_run_entry(run.id)
+        self._refocus()
+
+    async def _ensure_run_entry(self, run_id: str, *, charts: bool = False) -> None:
+        chat = self.chats.current
+        if chat is None:
+            return
+        for index, entry in enumerate(chat.entries):
+            if entry.kind == "run" and entry.run_id == run_id:
+                if charts:
+                    self._forced_charts.add(run_id)
+                    card = self._card_for(run_id)
+                    if card is not None:
+                        card.set_force_charts(True)
+                widget = self.query_one(Transcript).scroll_to_entry(index)
+                if widget is not None:
+                    widget.scroll_visible(animate=False, top=True)
+                return
+        run = self.service.get(run_id)
+        if run is None:
+            await self._message("error", "Прогон не найден.")
+            return
+        await self._add_entry(run_entry(run.id, run.mode))
+        if charts:
+            self._forced_charts.add(run_id)
+            card = self._card_for(run_id)
+            if card is not None:
+                card.set_force_charts(True)
+
+    def _last_run_id(self) -> str | None:
+        if self.run_controller.last_id:
+            return self.run_controller.last_id
+        chat = self.chats.current
+        if chat is not None:
+            for entry in reversed(chat.entries):
+                if entry.kind == "run" and entry.run_id:
+                    return entry.run_id
+        return None
+
+    async def _open_run_command(self, parsed: ParsedCommand, *, charts: bool) -> None:
+        value = parsed.args[0] if parsed.args else None
+        if value is None:
+            run_id = self._last_run_id()
+            if run_id is None:
+                await self._message("warn", "Прогонов пока нет.")
+                return
+        else:
+            run, error = self.run_controller.find(value)
+            if error or run is None:
+                await self._message("error", error or "Прогон не найден.")
+                return
+            run_id = run.id
+        await self._ensure_run_entry(run_id, charts=charts)
+
+    async def cmd_open(self, parsed: ParsedCommand) -> None:
+        await self._open_run_command(parsed, charts=False)
+
+    async def cmd_summary(self, parsed: ParsedCommand) -> None:
+        await self._open_run_command(parsed, charts=False)
+
+    async def cmd_charts(self, parsed: ParsedCommand) -> None:
+        await self._open_run_command(parsed, charts=True)
+
+    async def cmd_clone(self, parsed: ParsedCommand) -> None:
+        if not parsed.args:
+            await self._message("error", "Использование: /clone <id>")
+            return
+        run, error = self.run_controller.find(parsed.args[0])
+        if error or run is None:
+            await self._message("error", error or "Прогон не найден.")
+            return
+        chat = self.chats.current
+        if chat is None:
+            return
+        sample_defaults, param_defaults = defaults(run.experiment)
+        chat.experiment_id = run.experiment
+        chat.sample = {**sample_defaults, **(run.sample or {})}
+        chat.params = {**param_defaults, **run.params}
+        self.chats.touch()
+        await self._add_entry(experiment_entry(run.experiment, chat.params))
+        await self._message(
+            "info",
+            f"Контекст чата загружен из прогона #{run.id[:8]}: {run.experiment}.",
+        )
+        self._update_status()
+
+    # ------------------------------------------------------------------
+    # commands: view and system
+
+    async def cmd_settings(self, parsed: ParsedCommand) -> None:
+        if parsed.args:
+            section = parsed.args[0].lower()
+            if section == "output":
+                if len(parsed.args) < 2:
+                    await self._message("error", "Использование: /settings output data|charts")
+                    return
+                await self._set_output_mode(parsed.args[1])
+                return
+            if section == "theme":
+                if len(parsed.args) < 2:
+                    await self._message("error", "Использование: /settings theme <name>")
+                    return
+                await self._apply_theme(parsed.args[1])
+                return
+            await self._message("error", "Использование: /settings [output data|charts]")
+            return
+        self.push_screen(
+            SettingsScreen(
+                output_mode=self.settings.output_mode,
+                theme=display_theme(self.theme),
+            ),
+            self._on_settings_saved,
+        )
+
+    async def _on_settings_saved(self, result: SettingsResult | None) -> None:
+        if result is None:
+            self._refocus()
+            return
+        await self._set_output_mode(result.output_mode, quiet=True)
+        await self._apply_theme(result.theme, quiet=True)
+        await self._message(
+            "info",
+            f"Настройки: вывод {self.settings.output_mode}, тема {self.settings.theme}.",
+        )
+        self._refocus()
+
+    async def _set_output_mode(self, mode: str, *, quiet: bool = False) -> None:
+        cleaned = mode.strip().lower()
+        if cleaned not in OUTPUT_MODES:
+            await self._message("error", "Режим вывода: data или charts.")
+            return
+        self.settings.output_mode = cleaned
+        try:
+            self.settings_store.save(self.settings)
+        except OSError as exc:
+            await self._message("warn", f"Не удалось сохранить настройки: {exc}")
+        if cleaned == "data":
+            # Data mode is authoritative: it hides charts even when /charts was
+            # used explicitly. /charts can bring them back for this session.
+            self._forced_charts.clear()
+        for card in self.query_one(Transcript).cards():
+            if cleaned == "data":
+                card.set_force_charts(False)
+            card.set_output_mode(cleaned)
+        self._update_status()
+        if not quiet:
+            await self._message("info", f"Режим вывода: {cleaned}.")
+
+    async def _apply_theme(self, name: str, *, quiet: bool = False) -> None:
+        cleaned = name.strip().lower()
+        valid = set(THEME_CHOICES) | set(theme_choices())
+        if cleaned not in valid:
+            await self._message(
+                "error",
+                f"Неизвестная тема: {name}. Доступно: {', '.join(THEME_CHOICES)}.",
+            )
+            return
+        self.theme = normalize_theme(cleaned)
+        self.settings.theme = cleaned
+        try:
+            self.settings_store.save(self.settings)
+        except OSError as exc:
+            await self._message("warn", f"Не удалось сохранить настройки: {exc}")
+        self._update_status()
+        if not quiet:
+            await self._message("info", f"Тема: {cleaned}.")
+
+    async def cmd_theme(self, parsed: ParsedCommand) -> None:
+        if parsed.args:
+            if parsed.args[0].lower() == "status":
+                await self._add_entry(
+                    table_entry(
+                        "Тема",
+                        [
+                            ["текущая", self.theme],
+                            ["сохранённая", self.settings.theme],
+                            ["TINVEST_TUI_THEME", os.getenv("TINVEST_TUI_THEME", "") or "—"],
+                        ],
+                        headers=("Поле", "Значение"),
+                    )
+                )
+                return
+            await self._apply_theme(parsed.args[0])
+            return
+        self.push_screen(
+            ChoicePicker(
+                "Тема",
+                [
+                    Choice(value=name, label=name, description="Нативная тема Textual")
+                    for name in THEME_CHOICES
+                ],
+                current=self.settings.theme,
+            ),
+            self._on_theme_picked,
+        )
+
+    async def _on_theme_picked(self, name: str | None) -> None:
+        if name:
+            await self._apply_theme(name)
+        self._refocus()
+
+    async def cmd_search(self, parsed: ParsedCommand) -> None:
+        initial = " ".join(parsed.args)
+        self.push_screen(SearchScreen(self._searcher, initial=initial), self._on_search_result)
+
+    async def cmd_log(self, parsed: ParsedCommand) -> None:
+        if parsed.args and parsed.args[0].lower() == "clear":
+            self._log_lines.clear()
+            await self._message("info", "Лог очищен.")
+            return
+        self.push_screen(LogScreen(list(self._log_lines)), self._refocus)
+
+    async def cmd_status(self, parsed: ParsedCommand) -> None:
+        del parsed
+        chat = self.chats.current
+        if chat is None:
+            return
+        active = self.run_controller.active()
+        rows = [
+            ["чат", f"{chat.name} ({chat.id[:8]})"],
+            ["эксперимент", chat.experiment_id],
+            ["выборка", ", ".join(f"{key}={value}" for key, value in chat.sample.items())],
+            ["параметры", ", ".join(f"{key}={value}" for key, value in chat.params.items())],
+            ["прогон", f"#{active.id[:8]} · {status_label(active.status)}" if active else "нет"],
+            ["режим по умолчанию", self.default_mode],
+            ["вывод", self.settings.output_mode],
+            ["тема", self.theme],
+            ["токен", "задан" if self.token else "не задан"],
+            ["записей в ленте", str(len(chat.entries))],
+        ]
+        await self._add_entry(table_entry("Состояние", rows, headers=("Поле", "Значение")))
+
+    async def cmd_doctor(self, parsed: ParsedCommand) -> None:
+        del parsed
+        checks: list[list[str]] = []
+        checks.append(["токен", "задан" if self.token else "не задан (нужен для live)"])
+        checks.append(["каталог состояния", str(self.state_dir)])
+        checks.append(["каталог состояния доступен", "да" if os.access(self.state_dir, os.W_OK) else "нет"])
+        try:
+            labels = [status_label(run.status) for run in self.service.list(limit=5)]
+            checks.append(["прогонов в истории", str(len(self.service.list(limit=None)))])
+            checks.append(["последние прогоны", ", ".join(labels) if labels else "—"])
+        except OSError as exc:
+            checks.append(["история прогонов", f"ошибка чтения: {exc}"])
+        checks.append(["чатов", str(len(self.chat_store.list()))])
+        try:
+            checks.append(["Textual", importlib.metadata.version("textual")])
+        except importlib.metadata.PackageNotFoundError:
+            checks.append(["Textual", "не установлен"])
+        try:
+            from tinvest.research.universe import universe_path
+
+            check_path = universe_path(project_root())
+            checks.append(["каталог бумаг", f"{check_path} ({'есть' if check_path.is_file() else 'нет'})"])
+        except Exception as exc:  # noqa: BLE001 — doctor reports, never fails
+            checks.append(["каталог бумаг", f"ошибка: {exc}"])
+        checks.append(["легенда графиков", "ASCII" if is_ascii() else "Unicode"])
+        checks.append(["NO_COLOR", "да" if os.getenv("NO_COLOR") else "нет"])
+        await self._add_entry(table_entry("Проверка окружения", checks, headers=("Проверка", "Значение")))
+
+    async def cmd_help(self, parsed: ParsedCommand) -> None:
+        del parsed
+        self.push_screen(HelpScreen(), self._refocus)
+
+    async def cmd_quit(self, parsed: ParsedCommand) -> None:
+        del parsed
+        self._confirm_exit()
 
     # ------------------------------------------------------------------
     # helpers
 
-    def _experiment_by_id(self, experiment_id: str | None) -> dict[str, Any] | None:
-        for experiment in self.experiments:
-            if experiment["id"] == experiment_id:
-                return experiment
-        return None
+    def _tickers(self) -> tuple[tuple[str, str], ...]:
+        if self._ticker_options is None:
+            try:
+                from tinvest.research.universe import included_tickers
 
-    def _experiment_title(self, experiment_id: str) -> str:
-        experiment = self._experiment_by_id(experiment_id)
-        return str(experiment["title"]) if experiment is not None else experiment_id
+                self._ticker_options = included_tickers(project_root())
+            except Exception as exc:  # noqa: BLE001 — the picker is optional
+                logger.info("Ticker catalog unavailable: %s", exc)
+                self._ticker_options = []
+        return tuple(
+            (str(item.get("ticker")), str(item.get("name") or "")) for item in self._ticker_options
+        )

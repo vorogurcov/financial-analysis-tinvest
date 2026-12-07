@@ -21,10 +21,11 @@ from tinvest.analytics.distribution import DistributionConfig, ReturnDistributio
 from tinvest.analytics.hypotheses import HypothesisConfig, ReturnHypotheses
 from tinvest.analytics.vol_forecast import VolForecastConfig, VolatilityForecast
 from tinvest.analytics.volume import VolumeConfig, VolumeImpact
-from tinvest.execution.summaries import summary_to_dict
 from tinvest.charts.spec import charts_to_dicts
+from tinvest.common.cancel import CancelToken, cancel_scope, check_cancel
 from tinvest.common.paths import project_root
 from tinvest.execution.sample import SampleBundle, SampleKey, sample_cache
+from tinvest.execution.summaries import summary_to_dict
 from tinvest.research.universe import universe_path
 
 
@@ -35,9 +36,29 @@ def run_experiment(
     params: dict[str, Any],
     sample: dict[str, Any] | None,
     on_phase: Callable[[str], None] | None = None,
+    cancel: CancelToken | None = None,
 ) -> dict[str, Any]:
+    """Execute one experiment inside a cancellation scope."""
     if sample is None:
         raise ValueError("sample parameters are required")
+    with cancel_scope(cancel):
+        return _execute(
+            experiment=experiment,
+            token=token,
+            params=params,
+            sample=sample,
+            on_phase=on_phase,
+        )
+
+
+def _execute(
+    *,
+    experiment: str,
+    token: str,
+    params: dict[str, Any],
+    sample: dict[str, Any],
+    on_phase: Callable[[str], None] | None,
+) -> dict[str, Any]:
     key = SampleKey(
         lookback_days=int(sample.get("lookback_days", 1095)),
         min_bars=int(sample.get("min_bars", 252)),
@@ -45,9 +66,13 @@ def run_experiment(
         return_jump=float(sample.get("return_jump", 0.5)),
         refresh=bool(sample.get("refresh", False)),
     )
+    check_cancel()
     if on_phase is not None:
         on_phase("preparing_sample")
+    # The network call itself is not interruptible; the next checkpoint after
+    # it is where a cancelled run stops.
     bundle = sample_cache.get_or_build(token, key)
+    check_cancel()
     if on_phase is not None:
         on_phase("running")
 
@@ -62,6 +87,7 @@ def run_experiment(
     if runner is None:
         raise ValueError(f"Unknown experiment: {experiment}")
     result = runner(bundle=bundle, params=params)
+    check_cancel()
     result.setdefault("sample_meta", sample_meta(bundle))
     return result
 

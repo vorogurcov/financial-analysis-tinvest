@@ -9,6 +9,11 @@ export interface FieldSpec {
   max?: number | null
   step?: number | null
   required?: boolean
+  group?: string | null
+  help?: string | null
+  visible_if?: Record<string, string | number | boolean> | null
+  options?: string[] | null
+  uppercase?: boolean
 }
 
 export interface ExperimentMeta {
@@ -16,6 +21,7 @@ export interface ExperimentMeta {
   title: string
   description: string
   needs_sample: boolean
+  output_modes?: Array<'data' | 'charts'>
   fields: FieldSpec[]
   sample_fields: FieldSpec[]
 }
@@ -82,7 +88,8 @@ export interface ChartSpec {
 export interface RunStatus {
   id: string
   experiment: string
-  status: 'queued' | 'preparing_sample' | 'running' | 'done' | 'error'
+  status: 'queued' | 'preparing_sample' | 'running' | 'done' | 'error' | 'canceled'
+  mode?: 'live' | 'demo'
   created_at: string
   updated_at: string
   error: string | null

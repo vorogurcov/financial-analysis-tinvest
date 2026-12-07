@@ -23,6 +23,8 @@ class RunRequest(BaseModel):
     experiment: str
     params: dict[str, Any] = Field(default_factory=dict)
     sample: dict[str, Any] | None = None
+    # ``None`` keeps the service default (live for the API).
+    mode: str | None = None
 
 
 def _load_env() -> None:
@@ -91,7 +93,10 @@ def create_app() -> FastAPI:
                 token=_load_token(),
                 params=body.params,
                 sample=body.sample,
+                mode=body.mode,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"run_id": record.id}
@@ -123,6 +128,18 @@ def create_app() -> FastAPI:
     def active_run() -> dict[str, Any] | None:
         record = run_manager.active()
         return record.to_dict() if record is not None else None
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str) -> dict[str, Any]:
+        record = run_manager.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not run_manager.cancel(run_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Run is not active and cannot be cancelled",
+            )
+        return {"run_id": run_id, "canceled": True}
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:

@@ -16,6 +16,7 @@ from scipy import stats
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.stats.multitest import multipletests
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
 from tinvest.charts.spec import ChartSpec
 from tinvest.common.frame import TypedFrame
@@ -228,6 +229,7 @@ def _prepare_series(panel: PanelFrame, *, rv_window: int) -> dict[str, pd.DataFr
     working["time"] = pd.to_datetime(working["time"], utc=True)
     series: dict[str, pd.DataFrame] = {}
     for ticker, chunk in working.groupby("ticker", sort=True):
+        check_cancel()
         ordered = chunk.sort_values("time", kind="mergesort")
         mask = ordered["log_return"].notna()
         subset = ordered.loc[mask, ["time", "log_return"]].copy()
@@ -314,6 +316,7 @@ def _compute_tests(
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for ticker in sorted(series):
+        check_cancel()
         frame = series[ticker]
         r = frame["r"].to_numpy(dtype=float)
         n = int(r.size)

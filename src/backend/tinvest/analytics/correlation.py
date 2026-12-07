@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 from scipy import stats
 import statsmodels.api as sm
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
 from tinvest.analytics.distribution import assign_sector_groups
 from tinvest.charts.spec import ChartSpec
@@ -397,6 +398,7 @@ def _full_sample_pairs(
 
     rows: list[dict[str, object]] = []
     for i in range(n):
+        check_cancel()
         for j in range(i + 1, n):
             a = tickers[i]
             b = tickers[j]
@@ -532,6 +534,7 @@ def _rolling_windows(
 
     rows: list[dict[str, object]] = []
     for end in range(window - 1, len(dates)):
+        check_cancel()
         start = end - window + 1
         window_dates = dates[start : end + 1]
         chunk = wide.loc[window_dates]
@@ -851,6 +854,7 @@ def _rolling_stock_beta(
     market_values = market.reindex(stock.index).to_numpy(dtype=float)
     rows: list[dict[str, object]] = []
     for end in range(window - 1, len(dates)):
+        check_cancel()
         start = end - window + 1
         stock_window = stock_values[start : end + 1]
         market_window = market_values[start : end + 1]

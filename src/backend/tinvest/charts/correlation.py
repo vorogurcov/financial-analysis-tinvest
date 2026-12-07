@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.charts.spec import ChartSeries, ChartSpec
 
 
@@ -20,6 +21,7 @@ def correlation_charts(
     compare_alpha: float | None = None,
     compare_beta: float | None = None,
 ) -> list[ChartSpec]:
+    check_cancel()
     charts = [_heatmap(pearson, meta), _rolling(rolling)]
     joint = rolling.dropna(subset=["pair_corr", "market_rv"])
     if not joint.empty:

@@ -18,6 +18,7 @@ const STATUS_LABEL: Record<string, string> = {
   running: 'Считаем',
   done: 'Готово',
   error: 'Ошибка',
+  canceled: 'Отменено',
 }
 
 export function ExperimentPage({ experiments, results, onResult }: ExperimentPageProps) {
@@ -30,8 +31,6 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
   const [error, setError] = useState<string | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [liveStatus, setLiveStatus] = useState<string | null>(null)
-  const [compareOn, setCompareOn] = useState(false)
-  const [compareTicker, setCompareTicker] = useState('')
   const [tickerOptions, setTickerOptions] = useState<TickerOption[]>([])
 
   useEffect(() => {
@@ -41,8 +40,6 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
     setError(null)
     setActiveRunId(null)
     setLiveStatus(null)
-    setCompareOn(false)
-    setCompareTicker('')
   }, [experiment])
 
   useEffect(() => {
@@ -52,9 +49,10 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
       .then((rows) => {
         if (cancelled) return
         setTickerOptions(rows)
-        setCompareTicker((current) => {
-          if (current && rows.some((row) => row.ticker === current)) return current
-          return rows[0]?.ticker ?? ''
+        setParams((current) => {
+          const chosen = String(current.ticker ?? '')
+          if (chosen && rows.some((row) => row.ticker === chosen)) return current
+          return { ...current, ticker: rows[0]?.ticker ?? '' }
         })
       })
       .catch(() => {
@@ -73,7 +71,7 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
         const run = await fetchRun(activeRunId)
         if (cancelled) return
         setLiveStatus(run.status)
-        if (run.status === 'done' || run.status === 'error') {
+        if (run.status === 'done' || run.status === 'error' || run.status === 'canceled') {
           onResult(experiment.id, run)
           setBusy(false)
           setActiveRunId(null)
@@ -93,9 +91,10 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
   }, [activeRunId, experiment, onResult])
 
   const stored = experiment ? results[experiment.id] : undefined
+  const completed = stored?.status === 'done' || stored?.status === 'canceled'
   const charts = stored?.status === 'done' ? stored.charts : []
-  const summary = stored?.status === 'done' ? stored.summary : null
-  const message = stored?.status === 'done' ? stored.message : null
+  const summary = completed ? stored?.summary ?? null : null
+  const message = completed ? stored?.message ?? null : null
 
   const statusText = useMemo(() => {
     if (liveStatus) return STATUS_LABEL[liveStatus] ?? liveStatus
@@ -115,15 +114,9 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
     if (!experiment) return
     const current = experiment
     const runParams: ParamMap = { ...params }
-    if (current.id === 'correlation') {
-      runParams.compare = compareOn
-      if (compareOn) {
-        if (!compareTicker) {
-          setError('Выберите акцию для сравнения')
-          return
-        }
-        runParams.ticker = compareTicker
-      }
+    if (current.id === 'correlation' && runParams.compare && !runParams.ticker) {
+      setError('Выберите акцию для сравнения')
+      return
     }
     setError(null)
     setBusy(true)
@@ -170,43 +163,20 @@ export function ExperimentPage({ experiments, results, onResult }: ExperimentPag
           fields={experiment.fields}
           values={params}
           disabled={busy}
+          choices={{
+            ticker: tickerOptions.map((item) => ({
+              value: item.ticker,
+              label: `${item.ticker} — ${item.name}`,
+            })),
+          }}
           onChange={(name, value) => setParams((prev) => ({ ...prev, [name]: value }))}
         />
       </section>
 
-      {experiment.id === 'correlation' && (
-        <section className="panel">
-          <h2>Режим сравнения</h2>
-          <div className="compare-row">
-            <label className="param-field checkbox compare-toggle">
-              <input
-                type="checkbox"
-                checked={compareOn}
-                disabled={busy}
-                onChange={(event) => setCompareOn(event.target.checked)}
-              />
-              <span>Включить режим сравнения</span>
-            </label>
-            <label className="param-field">
-              <span>Акция</span>
-              <select
-                value={compareTicker}
-                disabled={busy || !compareOn || tickerOptions.length === 0}
-                onChange={(event) => setCompareTicker(event.target.value)}
-              >
-                {tickerOptions.length === 0 && <option value="">Нет акций в выборке</option>}
-                {tickerOptions.map((item) => (
-                  <option key={item.ticker} value={item.ticker}>
-                    {item.ticker} — {item.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        </section>
-      )}
-
       {statusText && <div className="banner info">{statusText}</div>}
+      {stored?.status === 'canceled' && !statusText && (
+        <div className="banner info">Прогон отменён</div>
+      )}
       {error && <div className="banner error">{error}</div>}
 
       {(summary || message) && (

@@ -11,6 +11,8 @@ import math
 import time
 from typing import Any
 
+from tinvest.common.cancel import CancelToken
+
 logger = logging.getLogger(__name__)
 
 
@@ -21,17 +23,22 @@ def demo_run_experiment(
     params: dict[str, Any],
     sample: dict[str, Any] | None,
     on_phase=None,
+    cancel: CancelToken | None = None,
 ) -> dict[str, Any]:
     del token, params
+    if cancel is not None:
+        cancel.check()
     if on_phase is not None:
         on_phase("preparing_sample")
     logger.info("Demo: preparing synthetic sample")
-    time.sleep(0.15)
+    _sleep(0.15, cancel)
     if on_phase is not None:
         on_phase("running")
     logger.info("Demo: running %s", experiment)
-    time.sleep(0.15)
+    _sleep(0.15, cancel)
     payload = _payload(experiment)
+    if cancel is not None:
+        cancel.check()
     payload["sample_meta"] = {
         "fingerprint": "sha256:demo",
         "n_tickers": 48,
@@ -40,6 +47,18 @@ def demo_run_experiment(
         "end": "2025-12-01T00:00:00+00:00",
     }
     return payload
+
+
+def _sleep(seconds: float, cancel: CancelToken | None) -> None:
+    """Sleep in small steps so cancellation is felt during the demo run."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel is not None:
+            cancel.check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.05, remaining))
 
 
 def _payload(experiment: str) -> dict[str, Any]:

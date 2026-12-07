@@ -20,9 +20,15 @@ PREPARING_SAMPLE = "preparing_sample"
 RUNNING = "running"
 DONE = "done"
 ERROR = "error"
+CANCELED = "canceled"
 
 ACTIVE_STATUSES = frozenset({QUEUED, PREPARING_SAMPLE, RUNNING})
-TERMINAL_STATUSES = frozenset({DONE, ERROR})
+TERMINAL_STATUSES = frozenset({DONE, ERROR, CANCELED})
+
+#: A run is either executed against real API data or on synthetic demo data.
+LIVE_MODE = "live"
+DEMO_MODE = "demo"
+RUN_MODES = frozenset({LIVE_MODE, DEMO_MODE})
 
 
 def utc_now() -> datetime:
@@ -85,6 +91,7 @@ class Run:
     updated_at: datetime
     params: dict[str, Any] = field(default_factory=dict)
     sample: dict[str, Any] | None = None
+    mode: str = LIVE_MODE
     started_at: datetime | None = None
     finished_at: datetime | None = None
     sample_fingerprint: str | None = None
@@ -116,6 +123,7 @@ class Run:
             "finished_at": iso(self.finished_at),
             "params": self.params,
             "sample": self.sample,
+            "mode": self.mode,
             "sample_fingerprint": self.sample_fingerprint,
             "sample_meta": self.sample_meta,
             "git_branch": self.git_branch,
@@ -149,6 +157,8 @@ class Run:
             updated_at=parse_dt(data.get("updated_at")) or utc_now(),
             params=dict(data.get("params") or {}),
             sample=dict(data["sample"]) if isinstance(data.get("sample"), dict) else None,
+            # Older run.json files predate demo/live separation.
+            mode=str(data.get("mode") or LIVE_MODE),
             started_at=parse_dt(data.get("started_at")),
             finished_at=parse_dt(data.get("finished_at")),
             sample_fingerprint=data.get("sample_fingerprint"),

@@ -1,20 +1,36 @@
 import type { FieldSpec, ParamMap } from '../types'
 
+export interface FieldChoice {
+  value: string
+  label: string
+}
+
 interface ParamFormProps {
   fields: FieldSpec[]
   values: ParamMap
   onChange: (name: string, value: string | number | boolean) => void
   disabled?: boolean
+  /** Optional closed option lists keyed by field name (e.g. ticker). */
+  choices?: Record<string, FieldChoice[]>
 }
 
-export function ParamForm({ fields, values, onChange, disabled }: ParamFormProps) {
-  if (!fields.length) {
+function isVisible(field: FieldSpec, values: ParamMap): boolean {
+  if (!field.visible_if) return true
+  for (const [name, expected] of Object.entries(field.visible_if)) {
+    if (values[name] !== expected) return false
+  }
+  return true
+}
+
+export function ParamForm({ fields, values, onChange, disabled, choices }: ParamFormProps) {
+  const visible = fields.filter((field) => isVisible(field, values))
+  if (!visible.length) {
     return <p className="muted">У этого эксперимента нет дополнительных параметров.</p>
   }
 
   return (
     <div className="param-grid">
-      {fields.map((field) => {
+      {visible.map((field) => {
         const value = values[field.name] ?? field.default
         if (field.type === 'boolean') {
           return (
@@ -26,6 +42,66 @@ export function ParamForm({ fields, values, onChange, disabled }: ParamFormProps
                 onChange={(event) => onChange(field.name, event.target.checked)}
               />
               <span>{field.label}</span>
+              {field.help && <small className="muted">{field.help}</small>}
+            </label>
+          )
+        }
+
+        const options = choices?.[field.name]
+        if (options && options.length) {
+          return (
+            <label key={field.name} className="param-field">
+              <span>{field.label}</span>
+              <select
+                value={String(value ?? '')}
+                disabled={disabled}
+                onChange={(event) => onChange(field.name, event.target.value)}
+              >
+                {options.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+              {field.help && <small className="muted">{field.help}</small>}
+            </label>
+          )
+        }
+
+        if (field.type === 'string') {
+          const options = field.options ?? []
+          if (options.length) {
+            return (
+              <label key={field.name} className="param-field">
+                <span>{field.label}</span>
+                <select
+                  value={String(value ?? '')}
+                  disabled={disabled}
+                  onChange={(event) => onChange(field.name, event.target.value)}
+                >
+                  {options.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+                {field.help && <small className="muted">{field.help}</small>}
+              </label>
+            )
+          }
+          return (
+            <label key={field.name} className="param-field">
+              <span>{field.label}</span>
+              <input
+                type="text"
+                value={String(value ?? '')}
+                disabled={disabled}
+                onChange={(event) => {
+                  const raw = event.target.value
+                  onChange(field.name, field.uppercase ? raw.toUpperCase() : raw)
+                }}
+              />
+              {field.help && <small className="muted">{field.help}</small>}
             </label>
           )
         }
@@ -47,6 +123,7 @@ export function ParamForm({ fields, values, onChange, disabled }: ParamFormProps
                 if (!Number.isNaN(parsed)) onChange(field.name, parsed)
               }}
             />
+            {field.help && <small className="muted">{field.help}</small>}
           </label>
         )
       })}

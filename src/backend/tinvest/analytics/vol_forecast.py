@@ -23,6 +23,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
 from tinvest.analytics.distribution import assign_sector_groups
 from tinvest.analytics.volume import add_volume_features
@@ -339,6 +340,7 @@ class VolatilityForecast(Analysis[VolForecastTables]):
         return self._working  # type: ignore[return-value]
 
     def analyze(self) -> VolForecastTables:
+        check_cancel()
         if self._panel is None or self._market is None or self._sample is None:
             raise RuntimeError("Call prepare() before analyze()")
         if self._labeled is None:
@@ -573,6 +575,7 @@ def _prepare_sample(
 
     parts: list[pd.DataFrame] = []
     for ticker, chunk in volume.groupby("ticker", sort=True):
+        check_cancel()
         ordered = chunk.sort_values("time", kind="mergesort").copy()
         log_return = ordered["log_return"].astype(float)
         ordered["rv_21"] = rolling_rv(log_return, _RV_21)
@@ -735,6 +738,7 @@ def _fit_models(
     *,
     random_state: int,
 ) -> dict[str, object]:
+    check_cancel()
     y_train = train["y"].to_numpy(dtype=int)
     y_test = test["y"].to_numpy(dtype=int)
     positive_rate = float(y_test.mean()) if len(y_test) else float("nan")
@@ -743,6 +747,7 @@ def _fit_models(
     score_constant = np.full(len(test), p_constant, dtype=float)
     p_constant_arr = score_constant.copy()
 
+    check_cancel()
     score_rv21 = test["rv_21"].to_numpy(dtype=float)
     rv_model = LogisticRegression(max_iter=500, random_state=random_state)
     rv_model.fit(train[["rv_21"]].to_numpy(dtype=float), y_train)
@@ -767,6 +772,7 @@ def _fit_models(
         max_iter=500,
         random_state=random_state,
     )
+    check_cancel()
     logit.fit(x_train_logit, y_train)
     p_logit = logit.predict_proba(x_test_logit)[:, 1]
     score_logit = p_logit

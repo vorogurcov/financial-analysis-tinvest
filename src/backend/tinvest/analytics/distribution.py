@@ -12,6 +12,7 @@ from matplotlib.figure import Figure
 from scipy import stats
 import statsmodels.formula.api as smf
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
 from tinvest.charts.spec import ChartSpec
 from tinvest.charts.stats import density_histogram, normal_pdf_curve, standardize_returns
@@ -248,6 +249,7 @@ def _compute_metrics(panel: PanelFrame, universe: UniverseFrame) -> InstrumentMe
 
     rows: list[dict[str, object]] = []
     for ticker, chunk in panel_df.groupby("ticker", sort=True):
+        check_cancel()
         meta = catalog.loc[catalog["ticker"] == ticker]
         if meta.empty:
             continue

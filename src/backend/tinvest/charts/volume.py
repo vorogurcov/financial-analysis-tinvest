@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import pandas as pd
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.charts.spec import ChartSeries, ChartSpec
 from tinvest.charts.stats import decile_means
 
 
 def volume_charts(sample: pd.DataFrame, coefficients: pd.DataFrame) -> list[ChartSpec]:
+    check_cancel()
     if sample.empty:
         return []
     return [
