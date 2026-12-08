@@ -17,6 +17,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
+# opensource.tbank.ru (индекс t-tech-investments) использует цепочку
+# Russian Trusted Root CA -> Russian Trusted Sub CA (2024). Этих корней нет в
+# публичных trust store, поэтому добавляем их в системное хранилище образа и
+# просим uv проверять TLS по нему (UV_SYSTEM_CERTS) вместо встроенных корней.
+# Источники: gu-st.ru (root) и AIA-сертификат CA Issuers из листового сертификата.
+COPY docker/certs/russian_trusted_root_ca.crt \
+     docker/certs/russian_trusted_sub_ca_2024.crt \
+     /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+ENV UV_SYSTEM_CERTS=1
+
 # Сначала только зависимости — слой переиспользуется при изменении кода
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --frozen --no-dev --no-install-project

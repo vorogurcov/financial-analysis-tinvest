@@ -15,6 +15,7 @@ from tinvest.catalog import get_experiment, list_experiments
 from tinvest.api.runs import run_manager
 from tinvest.common.paths import project_root
 from tinvest.research.universe import included_tickers
+from tinvest.runs.service import RunService
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +51,29 @@ def _load_token() -> str:
     return token
 
 
-def create_app() -> FastAPI:
+def _recovery_is_fatal(service: RunService) -> bool:
+    """A PostgreSQL history is part of the product; a file history is not.
+
+    With ``TINVEST_RUN_STORE=file`` (or ``auto`` without a DSN) a broken state
+    directory must only be logged: a read-only history may not block the API.
+    When PostgreSQL is the resolved store (``postgres``, or ``auto`` with a
+    DSN) the history is authoritative, so a failure to open it is a startup
+    error rather than a silently empty list.
+    """
+    return getattr(service.store, "kind", "file") == "postgres"
+
+
+def create_app(run_service: RunService | None = None) -> FastAPI:
     _load_env()
+    manager = run_service or run_manager
     # Close runs left behind by a previous API process so history does not show
-    # a permanently "running" job after a restart. A read-only history must not
-    # prevent the API from starting.
+    # a permanently "running" job after a restart. A read-only file history
+    # must not prevent the API from starting.
     try:
-        run_manager.recover()
-    except OSError:
+        manager.recover()
+    except Exception:
+        if _recovery_is_fatal(manager):
+            raise
         logger.exception("Could not recover interrupted runs")
     app = FastAPI(title="Tinvest Experiments", version="0.1.0")
     app.add_middleware(
@@ -88,7 +104,7 @@ def create_app() -> FastAPI:
         if body.sample is None:
             raise HTTPException(status_code=400, detail="sample parameters are required")
         try:
-            record = run_manager.start(
+            record = manager.start(
                 experiment=body.experiment,
                 token=_load_token(),
                 params=body.params,
@@ -110,7 +126,7 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
-        records = run_manager.list(
+        records = manager.list(
             limit=limit,
             offset=offset,
             experiment=experiment,
@@ -118,7 +134,7 @@ def create_app() -> FastAPI:
         )
         return {
             "runs": [record.to_summary_dict() for record in records],
-            "total": run_manager.count(experiment=experiment, status=status),
+            "total": manager.count(experiment=experiment, status=status),
             "limit": limit,
             "offset": offset,
         }
@@ -126,15 +142,15 @@ def create_app() -> FastAPI:
     # Declared before /api/runs/{run_id}, otherwise "active" is treated as an id.
     @app.get("/api/runs/active")
     def active_run() -> dict[str, Any] | None:
-        record = run_manager.active()
+        record = manager.active()
         return record.to_dict() if record is not None else None
 
     @app.post("/api/runs/{run_id}/cancel")
     def cancel_run(run_id: str) -> dict[str, Any]:
-        record = run_manager.get(run_id)
+        record = manager.get(run_id)
         if record is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if not run_manager.cancel(run_id):
+        if not manager.cancel(run_id):
             raise HTTPException(
                 status_code=409,
                 detail="Run is not active and cannot be cancelled",
@@ -143,7 +159,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
-        record = run_manager.get(run_id)
+        record = manager.get(run_id)
         if record is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return record.to_dict()

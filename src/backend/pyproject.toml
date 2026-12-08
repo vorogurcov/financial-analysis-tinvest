@@ -8,6 +8,8 @@ dependencies = [
     "fastapi",
     "matplotlib",
     "pandas",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
     "pyarrow>=26.0.1",
     "python-dotenv",
     "scikit-learn>=1.9.1",
@@ -38,6 +40,11 @@ explicit = true
 
 [tool.uv.sources]
 t-tech-investments = { index = "tbank" }
+
+[tool.pytest.ini_options]
+markers = [
+    "postgres: integration tests requiring a PostgreSQL database",
+]
 
 [dependency-groups]
 dev = [

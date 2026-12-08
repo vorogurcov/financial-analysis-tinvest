@@ -31,6 +31,7 @@
 ```bash
 cp src/backend/.env.example src/backend/.env     # затем вписать TINVEST_TOKEN
 cp src/frontend/.env.example src/frontend/.env
+cp .env.example .env                             # пароль PostgreSQL для compose
 docker compose up --build
 ```
 
@@ -38,11 +39,22 @@ docker compose up --build
 - API: <http://127.0.0.1:8000/api/health>
 - Swagger: <http://127.0.0.1:8000/docs>
 
-Остановить: `Ctrl+C` или `docker compose down`.
+`docker compose` поднимает три сервиса: `db` (PostgreSQL 16), `backend` и
+`frontend`. Backend стартует только после `pg_isready` и по умолчанию пишет
+историю прогонов в БД (`TINVEST_RUN_STORE=postgres`). Порт БД наружу не
+публикуется — он нужен с хоста только для `pg_import`/psql, и тогда его можно
+раскомментировать в `docker-compose.yml`.
+
+Остановить: `Ctrl+C` или `docker compose down` (данные БД остаются в volume
+`pgdata`; `docker compose down -v` удаляет и их).
 
 `nginx` во фронтенд-контейнере проксирует `/api` на сервис `backend`, поэтому
 из браузера всё ходит на один origin. Скачанные свечи лежат в
-`src/backend/data`, который смонтирован в контейнер и переживает пересоздание.
+`src/backend/data`, который смонтирован в контейнер и переживает пересоздание;
+в PostgreSQL они не попадают.
+
+Чтобы вернуться к файловой истории без БД, задайте `TINVEST_RUN_STORE=file`
+в корневом `.env` (или уберите `TINVEST_DATABASE_URL` из окружения backend).
 
 ### Запуск по отдельности
 
@@ -66,9 +78,22 @@ docker compose up --build frontend   # только UI, :5173
 | `TINVEST_RESEARCH_COMPARE_TICKER` | тикер для сравнения (опционально) |
 | `TINVEST_API_HOST` / `TINVEST_API_PORT` | адрес локального uvicorn |
 | `TINVEST_CORS_ORIGINS` | origin'ы через запятую для локальной разработки |
+| `TINVEST_RUN_STORE` | хранилище истории: `auto` / `file` / `postgres` |
+| `TINVEST_DATABASE_URL` | PostgreSQL DSN (fallback: `TINVEST_DB_DSN`) |
+| `TINVEST_RUNS_DIR` | каталог файловой истории (по умолчанию `data/state/runs`) |
+| `TINVEST_OWNER_HOST` | стабильный владелец прогонов (в Docker — `backend`) |
 
 В Docker значения `TINVEST_API_HOST=0.0.0.0` и `TINVEST_API_PORT=8000`
 задаются в `docker-compose.yml` и переопределяют `.env`.
+
+### Корневой `.env` — `db` для docker compose
+
+| Переменная | Назначение |
+| --- | --- |
+| `TINVEST_POSTGRES_DB` / `TINVEST_POSTGRES_USER` | имя БД и пользователь |
+| `TINVEST_POSTGRES_PASSWORD` | пароль (смените дефолт) |
+| `TINVEST_RUN_STORE` | `postgres` (по умолчанию в compose) или `file` |
+| `TINVEST_POSTGRES_PORT` | порт на хосте, если раскомментировать `ports` |
 
 ### Frontend — `src/frontend/.env`
 
@@ -111,7 +136,11 @@ cd src/backend
 uv sync --extra tui
 uv run tinvest-tui --demo      # синтетические данные, без токена и сети
 uv run tinvest-tui             # реальные эксперименты, TINVEST_TOKEN из .env
+uv run tinvest-tui --store postgres --database-url postgresql://...
 ```
+
+`--demo` всегда файловый. Без флага `--store` не-demo режим выбирает хранилище
+по `TINVEST_RUN_STORE`/`TINVEST_DATABASE_URL`; без DSN остаются файлы.
 
 Это исследовательский чат: лента результатов, composer и slash-команды.
 Чаты (`/new`, `/chats`) хранят свою ленту и контекст, `/run` и `/demo`
@@ -128,4 +157,11 @@ uv run tinvest-tui             # реальные эксперименты, TINV
 ```bash
 cd src/backend
 uv run pytest
+```
+
+Набор проходит без PostgreSQL. Интеграционные тесты БД опциональны:
+
+```bash
+TINVEST_TEST_DATABASE_URL=postgresql://tinvest:tinvest@localhost:5432/tinvest_test \
+uv run pytest -m postgres
 ```

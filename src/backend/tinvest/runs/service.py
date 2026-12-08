@@ -72,12 +72,19 @@ class RunService:
         self._mode = mode
         self._root = Path(root) if root is not None else project_root()
         self._git_reader = git_reader
-        self._host = socket.gethostname()
+        # A stable owner id across container restarts: a fresh random hostname
+        # would look like "another host" and block recovery of our own runs.
+        self._host = os.getenv("TINVEST_OWNER_HOST", "").strip() or socket.gethostname()
         self._lock = threading.Lock()
         self._active_id: str | None = None
         self._cache: dict[str, Run] = {}
         self._tokens: dict[str, CancelToken] = {}
         self._cancelling: set[str] = set()
+
+    @property
+    def store(self) -> RunStore:
+        """The backing store; the API uses it to pick an error policy."""
+        return self._store
 
     def start(
         self,

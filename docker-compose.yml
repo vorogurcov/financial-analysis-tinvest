@@ -1,22 +1,53 @@
 name: tinvest
 
 services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${TINVEST_POSTGRES_DB:-tinvest}
+      POSTGRES_USER: ${TINVEST_POSTGRES_USER:-tinvest}
+      POSTGRES_PASSWORD: ${TINVEST_POSTGRES_PASSWORD:-tinvest}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Порт наружу нужен только для локальной разработки/миграции с хоста.
+    # Для продакшена лучше не публиковать.
+    # ports:
+    #   - "${TINVEST_POSTGRES_PORT:-5432}:5432"
+
   backend:
     build:
       context: ./src/backend
       dockerfile: Dockerfile
     image: tinvest-backend:local
+    # Стабильный hostname нужен восстановлению прерванных прогонов:
+    # случайный hostname после перезапуска выглядит как «чужой» владелец.
+    hostname: backend
     env_file:
       - ./src/backend/.env
     environment:
       # Внутри контейнера сервер должен слушать все интерфейсы
       TINVEST_API_HOST: 0.0.0.0
       TINVEST_API_PORT: "8000"
+      TINVEST_RUN_STORE: ${TINVEST_RUN_STORE:-postgres}
+      TINVEST_OWNER_HOST: backend
+      TINVEST_DATABASE_URL: postgresql://${TINVEST_POSTGRES_USER:-tinvest}:${TINVEST_POSTGRES_PASSWORD:-tinvest}@db:5432/${TINVEST_POSTGRES_DB:-tinvest}
     ports:
       - "8000:8000"
     volumes:
-      # Скачанные свечи и universe переживают пересоздание контейнера
+      # Скачанные свечи и universe переживают пересоздание контейнера.
+      # В PostgreSQL они не пишутся.
       - ./src/backend/data:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
 
   frontend:
     build:
@@ -27,3 +58,6 @@ services:
       - ./src/frontend/.env
     ports:
       - "5173:80"
+
+volumes:
+  pgdata:

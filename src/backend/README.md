@@ -21,6 +21,23 @@ docker build -t tinvest-backend .
 
 Из корня репозитория сервис поднимается через `docker compose up backend`.
 
+### Сертификаты T-Bank package index
+
+`t-tech-investments` ставится из `opensource.tbank.ru`, чей TLS-сертификат
+выпущен цепочкой `Russian Trusted Root CA` → `Russian Trusted Sub CA (2024)`.
+Этих корней нет в публичных trust store (Debian/Mozilla), поэтому в образ
+добавлены файлы `docker/certs/*.crt`:
+
+- `russian_trusted_root_ca.crt` — с `gu-st.ru`, действует до 2032 года;
+- `russian_trusted_sub_ca_2024.crt` — CA Issuers из AIA листового сертификата
+  `opensource.tbank.ru`, действует до 2029 года.
+
+`Dockerfile` кладёт их в `/usr/local/share/ca-certificates/`, запускает
+`update-ca-certificates` и выставляет `UV_SYSTEM_CERTS=1`, чтобы `uv` проверял
+TLS по системному хранилищу образа, а не по встроенным webpki-корням. Это
+настоящая проверка сертификата, а не отключение TLS. При ротации цепочки
+обновите файлы в `docker/certs/`.
+
 ## Переменные окружения
 
 Читаются из `src/backend/.env` (локально) или из `env_file` в `docker-compose.yml`.
@@ -38,11 +55,92 @@ data/state/runs/
     run.json       # params, sample, git, status, summary, charts, message, error
 ```
 
-`run.json` — источник истины для истории. Большие аналитические таблицы сюда
-не пишутся: для них позже будет отдельный адаптер (ClickHouse), а метаданные
-прогона останутся компактными и изменяемыми.
+`run.json` — источник истины для файловой истории. Большие аналитические
+таблицы сюда не пишутся: для них позже будет отдельный адаптер (ClickHouse), а
+метаданные прогона останутся компактными и изменяемыми.
 
 Путь можно переопределить переменной `TINVEST_RUNS_DIR`.
+
+### Хранилище: файл или PostgreSQL
+
+`RunStore` (`tinvest.runs.store`) — шов хранения: `RunService` не знает, куда
+именно пишется прогон. Реализаций две, контракт (`save`/`get`/`list`) общий:
+
+- `FileRunStore` — один `run.json` на прогон; работает без БД, используется в
+  `--demo`, тестах и как fallback;
+- `PostgresRunStore` — таблица `runs` с JSONB-полями; общая история для API и
+  TUI, несколько процессов видят записи друг друга сразу.
+
+Выбор задаётся `TINVEST_RUN_STORE` и наличием DSN:
+
+| `TINVEST_RUN_STORE` | DSN задан | Хранилище |
+| --- | --- | --- |
+| `file` | неважно | файлы |
+| `postgres` | нет | ошибка конфигурации |
+| `postgres` | да | PostgreSQL |
+| `auto` (по умолчанию) | да | PostgreSQL |
+| `auto` | нет | файлы |
+
+DSN берётся из `TINVEST_DATABASE_URL`, fallback — `TINVEST_DB_DSN`. Префикс
+`postgresql+psycopg://` нормализуется в `postgresql://`. Пароль не попадает в
+логи и тексты ошибок.
+
+Подключение ленивое: `PostgresRunStore` не соединяется в конструкторе, поэтому
+импорт приложения и `tinvest-tui --demo` не требуют сервера. Схема создаётся
+при первой операции; миграции (`tinvest.db.migrations`) версионируются в
+`schema_migrations` и применяются под advisory lock, так что два контейнера
+могут стартовать одновременно.
+
+Что хранится в БД: только запись прогона (`params`, `sample`, `summary`,
+`charts`, `artifacts`, git/owner-метаданные). Свечи, панели и parquet/CSV в
+`data/processed` остаются файловыми. Чаты и `tui.json` тоже пока файловые.
+
+#### Запуск с PostgreSQL локально
+
+```bash
+cd src/backend
+export TINVEST_DATABASE_URL=postgresql://tinvest:tinvest@localhost:5432/tinvest
+export TINVEST_RUN_STORE=postgres     # опционально: auto включит БД сам
+uv run python -m tinvest.api
+```
+
+Без DSN всё продолжает работать на файлах; `TINVEST_RUN_STORE=file` заставляет
+файловое хранилище даже при заданном DSN.
+
+#### Docker Compose
+
+Сервис `db` поднимается вместе с backend и ждёт `pg_isready`; backend получает
+`TINVEST_DATABASE_URL` и `TINVEST_OWNER_HOST=backend`, а `hostname: backend`
+делает владельца прогонов стабильным между перезапусками (иначе `recover()`
+считал бы старые прогоны чужими). Пароль и имя БД задаются в корневом `.env`
+(см. `.env.example`).
+
+#### Импорт старой истории
+
+Автоматического переноса при старте нет. Файловые прогоны копируются вручную:
+
+```bash
+cd src/backend
+uv run python -m tinvest.runs.pg_import \
+  --runs-dir data/state/runs \
+  --database-url postgresql://tinvest:tinvest@localhost:5432/tinvest \
+  --dry-run        # затем без --dry-run
+```
+
+Существующие записи пропускаются; `--overwrite` заменяет их. Битые `run.json`
+пропускаются с предупреждением, как и в истории.
+
+#### Ограничения
+
+- Рыночные данные (свечи, панели, parquet/CSV) в PostgreSQL не пишутся.
+- Чаты TUI и `tui.json` остаются файловыми.
+- Single-flight прогонов — на процесс. Несколько реплик backend потребуют
+  глобальной блокировки (advisory lock или таблица активных прогонов).
+- `recover()` при выбранном PostgreSQL (включая `auto` с DSN) считается
+  обязательным: ошибка подключения на старте API не проглатывается, в отличие
+  от файлового хранилища. В TUI та же ошибка попадает в лог, а не роняет
+  приложение.
+
 
 ### API истории
 
@@ -74,7 +172,15 @@ uv sync --extra tui
 uv run tinvest-tui --demo   # синтетика: без токена, сети и кэша свечей
 uv run tinvest-tui          # реальный прогон, токен из .env
 uv run tinvest-tui --chat <id> --runs-dir PATH
+uv run tinvest-tui --store postgres \
+  --database-url postgresql://tinvest:tinvest@localhost:5432/tinvest
 ```
+
+`--demo` всегда пишет прогоны в файлы, даже если DSN задан: демо не должно
+зависеть от сервера. Без флага `--store` не-demo режим читает
+`TINVEST_RUN_STORE` (по умолчанию `auto`). `--runs-dir` по-прежнему задаёт
+каталог для файловых прогонов, а чаты и настройки остаются в его родителе,
+даже когда сами прогоны ушли в PostgreSQL.
 
 TUI — терминальный исследовательский чат: вертикальная лента, один composer и
 slash-команды. Результаты встраиваются в ленту карточкой прогона; отдельного
@@ -165,6 +271,19 @@ data/state/
 ```bash
 uv run pytest
 ```
+
+Тесты герметичны: autouse-фикстура в `tests/conftest.py` выставляет
+`TINVEST_RUN_STORE=file` и убирает DSN, поэтому весь набор проходит без
+PostgreSQL. Интеграционные тесты помечены `postgres` и запускаются только с
+отдельной тестовой базой:
+
+```bash
+TINVEST_TEST_DATABASE_URL=postgresql://tinvest:tinvest@localhost:5432/tinvest_test \
+uv run pytest -m postgres
+```
+
+`tests/test_store_contract.py` гоняет один и тот же контракт для обоих
+хранилищ, `tests/test_runs_postgres.py` — жизненный цикл прогона и `recover()`.
 
 `tests/test_tui_app.py` — headless Textual (чат, команды, прогоны, отмена,
 поиск, 80×24), `tests/test_tui_commands.py` — реестр/парсер/completion,

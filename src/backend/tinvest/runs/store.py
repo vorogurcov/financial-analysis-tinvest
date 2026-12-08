@@ -1,9 +1,10 @@
 """Run persistence ports and a file-backed implementation.
 
-``RunStore`` is the seam for storage. Today runs are written as one JSON file
-per run, which is enough for a local research tool and keeps results readable
-without a database. When the metadata moves to a transactional database, a new
-adapter can implement the same protocol.
+``RunStore`` is the seam for storage. ``FileRunStore`` writes one JSON file per
+run, which is enough for a local research tool and keeps results readable
+without a database. ``PostgresRunStore`` (``tinvest.runs.store_postgres``)
+implements the same protocol on top of a single ``runs`` table and is selected
+by ``tinvest.runs.store_factory``.
 
 Large analytical tables are intentionally *not* part of this store: they will
 go to ClickHouse through a separate table/result adapter, so the metadata store
@@ -63,6 +64,9 @@ class RunStore(Protocol):
 
 class FileRunStore:
     """One ``<run>/run.json`` file per run, written atomically."""
+
+    #: Lets the API decide whether a failing ``recover()`` is fatal.
+    kind = "file"
 
     def __init__(self, root: Path | str | None = None) -> None:
         self.root = Path(root) if root is not None else runs_dir()

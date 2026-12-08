@@ -228,7 +228,7 @@ class TinvestTui(App[None]):
         self._install_logging()
         try:
             self._recovered = self.service.recover()
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 — a DB outage must not crash the UI
             self.write_log(f"Не удалось восстановить историю: {exc}")
         chat = self.chats.open_last(chat_id=self.initial_chat_id or self.settings.last_chat_id)
         self._remember_chat(chat)
@@ -450,7 +450,7 @@ class TinvestTui(App[None]):
         if head in {"open", "clone", "summary", "charts", "history"}:
             try:
                 runs = self.service.list(limit=50)
-            except OSError:
+            except Exception:  # noqa: BLE001 — palette stays usable without a DB
                 runs = []
             if head == "charts":
                 last = self.run_controller.last()
@@ -1426,7 +1426,7 @@ class TinvestTui(App[None]):
             labels = [status_label(run.status) for run in self.service.list(limit=5)]
             checks.append(["прогонов в истории", str(len(self.service.list(limit=None)))])
             checks.append(["последние прогоны", ", ".join(labels) if labels else "—"])
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 — /doctor reports any store failure
             checks.append(["история прогонов", f"ошибка чтения: {exc}"])
         checks.append(["чатов", str(len(self.chat_store.list()))])
         try:
