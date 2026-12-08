@@ -164,6 +164,117 @@ uv run python -m tinvest.runs.pg_import \
 FastAPI. Поэтому будущие TUI и MCP-адаптер смогут вызывать те же
 `RunService` и `run_experiment` без второго контура исполнения.
 
+## Хранение аналитических данных (ClickHouse)
+
+Панель и рыночная серия — свойство сэмпла, а не прогона. Поэтому тяжёлые
+аналитические таблицы живут отдельно от истории прогонов, в опциональном
+ClickHouse, а `RunStore` остаётся компактным и изменяемым.
+
+| Слой | Что хранит | Где |
+| --- | --- | --- |
+| `runs` | метаданные прогона, `summary`, `charts`, `artifacts` | PostgreSQL или `run.json` |
+| `panel_daily` / `market_daily` | снапшот панели и равновзвешенной рыночной серии | ClickHouse |
+| parquet/CSV | исходные свечи, universe, панель сборки | `data/` (источник истины v1) |
+
+ClickHouse не является источником истины для панели в v1: parquet остаётся
+источником сборки, а ClickHouse — опубликованным снапшотом.
+
+### Включение
+
+Без `TINVEST_CLICKHOUSE_HOST` (или с пустым значением) хранилище отключено:
+публикация возвращает пустой список, ошибок нет, приложение и тесты работают
+как раньше. Импорт модулей `tinvest.clickhouse` не импортирует драйвер и не
+читает env на уровне модуля — клиент ленивый.
+
+Переменные (см. `.env.example`):
+
+| Переменная | По умолчанию | Смысл |
+| --- | --- | --- |
+| `TINVEST_CLICKHOUSE_HOST` | — | пусто = запись выключена |
+| `TINVEST_CLICKHOUSE_PORT` | `8123` | HTTP-порт |
+| `TINVEST_CLICKHOUSE_USER` | `default` | пользователь |
+| `TINVEST_CLICKHOUSE_PASSWORD` | `""` | пароль, в `repr`/логи не попадает |
+| `TINVEST_CLICKHOUSE_DB` | `tinvest` | база, создаётся при первом обращении |
+| `TINVEST_CLICKHOUSE_SECURE` | `0` | `1` → HTTPS |
+| `TINVEST_CLICKHOUSE_REQUIRED` | `0` | `1` → ошибка публикации роняет прогон |
+
+В Docker сервис `clickhouse` поднимается вместе с остальными, но `depends_on`
+для него нет: backend стартует и работает без него, а клиент подключается
+лениво. Порт `8123` наружу не публикуется; для DBeaver или
+`clickhouse-client` с хоста раскомментируйте `ports` у сервиса `clickhouse`.
+
+### `sample_id` и `sample_publications`
+
+У сэмпла две идентичности:
+
+- `sample_fingerprint` — структурный отпечаток (`sha256:` + 16 hex): тикеры,
+  даты, число строк. Пишется в `run.sample_fingerprint` и годится только для
+  сверки прогонов.
+- `sample_id` — содержательный хеш (`sha256:` + 32 hex) панели и рынка.
+  Пишется в префикс `ORDER BY` таблиц и в `sample_publications`.
+
+Публикация идемпотентна по `sample_id`: повторный прогон на том же сэмпле
+ничего не вставляет, а `ReplacingMergeTree` схлопывает случайные дубли. Каждый
+уникальный по содержимому сэмпл — отдельный снапшот, и старые снапшоты **не
+удаляются**: исключённые тикеры и суженные окна не оставляют «мусорных» строк
+в активном срезе, а фаза «снапшот на прогон» получается бесплатно.
+
+Активный срез — строка `sample_publications` с максимальным `published_at`
+(tie-break — `sample_id`). Никаких мутаций и флага `is_active`.
+
+Пример запроса активного среза:
+
+```sql
+SELECT ticker, count() AS days
+FROM panel_daily FINAL
+WHERE sample_id = (
+    SELECT sample_id FROM sample_publications FINAL
+    ORDER BY published_at DESC, sample_id DESC LIMIT 1
+)
+GROUP BY ticker ORDER BY ticker LIMIT 10;
+```
+
+`FINAL` обязателен: `ReplacingMergeTree` дедуплицирует только при мерже, а
+только что опубликованная строка должна читаться сразу. Запросы из приложения
+идут через `tinvest.clickhouse.reader` — он резолвит активный срез, приводит
+`NULL → NaN` для `log_return` и возвращает валидированные `PanelFrame` /
+`MarketFrame`.
+
+### Публикация и backfill
+
+В live-прогонах API и TUI раннер получает колбэк `on_sample`: сразу после
+сборки сэмпла (до аналитики) публикуются `panel_daily` → `market_daily` →
+`sample_publications`. Реестр пишется последним и служит commit-маркером. Если
+публикация упала, прогон продолжается, а в `artifacts` появляется запись
+`status=error`; при `TINVEST_CLICKHOUSE_REQUIRED=1` прогон падает до аналитики.
+Демо-раннер не оборачивается и ClickHouse не трогает.
+
+Ручной backfill из parquet (никогда не побочный эффект старта):
+
+```bash
+cd src/backend
+uv run python -m tinvest.clickhouse.import_parquet --dry-run
+uv run python -m tinvest.clickhouse.import_parquet --verify
+uv run python -m tinvest.clickhouse.import_parquet --force   # ручной перезалив
+```
+
+`--dry-run` печатает `sample_id` и размеры без сети. Повторный импорт того же
+содержимого ничего не пишет: тот же контент даёт тот же `sample_id`.
+`--verify` сравнивает `count_rows` с длинами панели и рынка и завершается с
+кодом 1 при несовпадении.
+
+Автоматической чистки старых снапшотов в v1 нет: `ALTER TABLE … DELETE` —
+ручная операция. Тесты ClickHouse помечены `clickhouse`, гоняются только с
+отдельной базой и пропускаются без `TINVEST_TEST_CLICKHOUSE_HOST`:
+
+```bash
+TINVEST_TEST_CLICKHOUSE_HOST=localhost \
+TINVEST_TEST_CLICKHOUSE_USER=tinvest \
+TINVEST_TEST_CLICKHOUSE_PASSWORD=tinvest \
+TINVEST_TEST_CLICKHOUSE_DB=tinvest_test \
+uv run pytest -m clickhouse
+```
+
 ## TUI
 
 ```bash

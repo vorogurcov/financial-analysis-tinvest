@@ -37,8 +37,14 @@ def run_experiment(
     sample: dict[str, Any] | None,
     on_phase: Callable[[str], None] | None = None,
     cancel: CancelToken | None = None,
+    on_sample: Callable[[SampleBundle], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one experiment inside a cancellation scope."""
+    """Execute one experiment inside a cancellation scope.
+
+    ``on_sample`` is an optional hook that receives the built sample before any
+    analytics run. The runner itself knows nothing about storage: the API and
+    the TUI pass a ClickHouse publisher through it.
+    """
     if sample is None:
         raise ValueError("sample parameters are required")
     with cancel_scope(cancel):
@@ -48,6 +54,7 @@ def run_experiment(
             params=params,
             sample=sample,
             on_phase=on_phase,
+            on_sample=on_sample,
         )
 
 
@@ -58,6 +65,7 @@ def _execute(
     params: dict[str, Any],
     sample: dict[str, Any],
     on_phase: Callable[[str], None] | None,
+    on_sample: Callable[[SampleBundle], None] | None = None,
 ) -> dict[str, Any]:
     key = SampleKey(
         lookback_days=int(sample.get("lookback_days", 1095)),
@@ -73,6 +81,10 @@ def _execute(
     # it is where a cancelled run stops.
     bundle = sample_cache.get_or_build(token, key)
     check_cancel()
+    if on_sample is not None:
+        # Exactly once per run, before analytics. Exceptions propagate: the
+        # caller's policy decides whether a publication failure is fatal.
+        on_sample(bundle)
     if on_phase is not None:
         on_phase("running")
 

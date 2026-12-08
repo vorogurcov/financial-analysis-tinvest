@@ -39,11 +39,12 @@ docker compose up --build
 - API: <http://127.0.0.1:8000/api/health>
 - Swagger: <http://127.0.0.1:8000/docs>
 
-`docker compose` поднимает три сервиса: `db` (PostgreSQL 16), `backend` и
-`frontend`. Backend стартует только после `pg_isready` и по умолчанию пишет
-историю прогонов в БД (`TINVEST_RUN_STORE=postgres`). Порт БД наружу не
-публикуется — он нужен с хоста только для `pg_import`/psql, и тогда его можно
-раскомментировать в `docker-compose.yml`.
+`docker compose` поднимает четыре сервиса: `db` (PostgreSQL 16),
+`clickhouse` (аналитическое хранилище), `backend` и `frontend`. Backend
+стартует только после `pg_isready` и по умолчанию пишет историю прогонов в БД
+(`TINVEST_RUN_STORE=postgres`). Порт БД наружу не публикуется — он нужен с
+хоста только для `pg_import`/psql, и тогда его можно раскомментировать в
+`docker-compose.yml`.
 
 Остановить: `Ctrl+C` или `docker compose down` (данные БД остаются в volume
 `pgdata`; `docker compose down -v` удаляет и их).
@@ -52,6 +53,15 @@ docker compose up --build
 из браузера всё ходит на один origin. Скачанные свечи лежат в
 `src/backend/data`, который смонтирован в контейнер и переживает пересоздание;
 в PostgreSQL они не попадают.
+
+Аналитические снимки панели (`panel_daily`, `market_daily`) публикуются в
+ClickHouse и живут отдельно от истории прогонов; подробности, переменные и
+SQL — в разделе
+[«Хранение аналитических данных»](src/backend/README.md#хранение-аналитических-данных-clickhouse).
+Без `TINVEST_CLICKHOUSE_HOST` публикация отключена и стек работает как раньше.
+HTTP-порт `8123` наружу не публикуется — он нужен с хоста только для DBeaver
+или `clickhouse-client`, и тогда его можно раскомментировать в
+`docker-compose.yml`.
 
 Чтобы вернуться к файловой истории без БД, задайте `TINVEST_RUN_STORE=file`
 в корневом `.env` (или уберите `TINVEST_DATABASE_URL` из окружения backend).
@@ -82,6 +92,8 @@ docker compose up --build frontend   # только UI, :5173
 | `TINVEST_DATABASE_URL` | PostgreSQL DSN (fallback: `TINVEST_DB_DSN`) |
 | `TINVEST_RUNS_DIR` | каталог файловой истории (по умолчанию `data/state/runs`) |
 | `TINVEST_OWNER_HOST` | стабильный владелец прогонов (в Docker — `backend`) |
+| `TINVEST_CLICKHOUSE_HOST` | хост ClickHouse; пусто = публикация выключена |
+| `TINVEST_CLICKHOUSE_DB` / `TINVEST_CLICKHOUSE_USER` / `TINVEST_CLICKHOUSE_PASSWORD` | база и доступ к ClickHouse |
 
 В Docker значения `TINVEST_API_HOST=0.0.0.0` и `TINVEST_API_PORT=8000`
 задаются в `docker-compose.yml` и переопределяют `.env`.
@@ -94,6 +106,9 @@ docker compose up --build frontend   # только UI, :5173
 | `TINVEST_POSTGRES_PASSWORD` | пароль (смените дефолт) |
 | `TINVEST_RUN_STORE` | `postgres` (по умолчанию в compose) или `file` |
 | `TINVEST_POSTGRES_PORT` | порт на хосте, если раскомментировать `ports` |
+| `TINVEST_CLICKHOUSE_DB` / `TINVEST_CLICKHOUSE_USER` | база и пользователь ClickHouse |
+| `TINVEST_CLICKHOUSE_PASSWORD` | пароль ClickHouse (смените дефолт) |
+| `TINVEST_CLICKHOUSE_HTTP_PORT` | порт 8123 на хосте, если раскомментировать `ports` |
 
 ### Frontend — `src/frontend/.env`
 
