@@ -84,7 +84,6 @@ docker compose up --build frontend   # только UI, :5173
 | --- | --- |
 | `TINVEST_TOKEN` | токен T-Invest API (обязателен) |
 | `TINVEST_RESEARCH_LOOKBACK_DAYS` | глубина истории по умолчанию |
-| `TINVEST_RESEARCH_MAX_NAMES` | максимум бумаг в выборке |
 | `TINVEST_RESEARCH_COMPARE_TICKER` | тикер для сравнения (опционально) |
 | `TINVEST_API_HOST` / `TINVEST_API_PORT` | адрес локального uvicorn |
 | `TINVEST_CORS_ORIGINS` | origin'ы через запятую для локальной разработки |
@@ -163,6 +162,30 @@ uv run tinvest-tui --store postgres --database-url postgresql://...
 по чату. Режим вывода (`data`/`charts`) и тема переключаются через `/settings`
 и `/theme`; в `data` явный `/charts` показывает графики только до смены режима
 или перезапуска. Настройки и чаты лежат рядом с прогонами в `data/state`.
+
+### Портфели
+
+Каждый прогон идёт по одному портфелю — именованному набору тикеров. При первом
+запуске создаётся `default` из 15 бумаг (`SBER, LKOH, GAZP, VTBR, T, YDEX, X5,
+ROSN, NVTK, GMKN, PLZL, TATN, MOEX, CHMF, MTSS`); он защищён от удаления,
+переименования и правки состава и при повреждении файла восстанавливается.
+
+- Портфели лежат в `data/state/portfolios/<id>.json` (рядом с `chats/`); `--runs-dir`
+  переносит их вместе с чатами.
+- Активный портфель хранится в чате: `/portfolio` — показать, `/portfolio use
+  <имя>` или просто `/portfolio <имя>` — переключить, `/portfolios` — пикер
+  (создание, имя, состав, удаление двойным `d`).
+- `/portfolio new <имя> <TICKERS…>` создаёт портфель и переключает на него;
+  `/portfolio edit` — форма «имя + состав»; `/portfolio add|remove <TICKERS…>`
+  правит состав. Пустой портфель запрещён, кап — 500 тикеров.
+- Состав прогона фиксируется в `run.sample.portfolio`, поэтому правка или
+  удаление портфеля не меняет историю, а `/clone` переносит портфель в чат.
+- Режима «весь рынок» больше нет: `research __main__` считает по `default`
+  (15 имён), а не по top-80 по обороту. `TINVEST_RESEARCH_MAX_NAMES` не читается.
+- Эксперименты `correlation`, `hypotheses` и `vol_forecast` рассчитаны на
+  кросс-секцию (20/15/40 имён). На меньшем портфеле они всё равно выполняются,
+  но пишут жёлтое предупреждение в `/log` и в карточку прогона: результаты
+  могут быть менее надёжными. Порог в форме — рекомендуемый минимум.
 
 Полный список команд, клавиш и ограничений — в
 [`src/backend/README.md`](src/backend/README.md#tui).

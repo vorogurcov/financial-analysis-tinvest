@@ -106,7 +106,13 @@ def make_bundle() -> Callable[..., object]:
         market["n_names"] = market["n_names"].astype("int64")
 
         return SampleBundle(
-            key=SampleKey(0, 0, 0, 0.5, False),
+            key=SampleKey(
+                lookback_days=0,
+                min_bars=0,
+                return_jump=0.5,
+                refresh=False,
+                tickers=("AAA", "BBB", "CCC"),
+            ),
             universe=UniverseFrame.blank(),
             panel=PanelFrame.build(panel),
             market=MarketFrame.build(market),

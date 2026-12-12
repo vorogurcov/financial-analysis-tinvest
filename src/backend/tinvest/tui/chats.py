@@ -64,6 +64,11 @@ class ChatEntry:
         )
 
 
+def _optional_str(value: object) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
 @dataclass
 class Chat:
     id: str
@@ -71,6 +76,8 @@ class Chat:
     created_at: datetime
     updated_at: datetime
     experiment_id: str = "distribution"
+    #: The portfolio a run from this chat uses; ``None`` means "default".
+    portfolio_id: str | None = None
     sample: dict[str, Any] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     entries: list[ChatEntry] = field(default_factory=list)
@@ -84,6 +91,7 @@ class Chat:
             "created_at": iso(self.created_at),
             "updated_at": iso(self.updated_at),
             "experiment_id": self.experiment_id,
+            "portfolio_id": self.portfolio_id,
             "sample": self.sample,
             "params": self.params,
             "entries": [entry.to_dict() for entry in self.entries],
@@ -98,6 +106,7 @@ class Chat:
             created_at=parse_dt(data.get("created_at")) or utc_now(),
             updated_at=parse_dt(data.get("updated_at")) or utc_now(),
             experiment_id=str(data.get("experiment_id") or "distribution"),
+            portfolio_id=_optional_str(data.get("portfolio_id")),
             sample=dict(data.get("sample") or {}),
             params=dict(data.get("params") or {}),
             entries=[ChatEntry.from_dict(item) for item in data.get("entries") or [] if isinstance(item, dict)],

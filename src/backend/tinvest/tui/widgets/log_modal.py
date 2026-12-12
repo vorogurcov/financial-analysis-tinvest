@@ -2,13 +2,33 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import logging
 from typing import Any
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import RichLog
+
+
+@dataclass(frozen=True)
+class LogLine:
+    """One buffered log line plus the level it was emitted at."""
+
+    level: int
+    text: str
+
+
+def line_style(level: int) -> str:
+    """Colour for a log level: red for errors, yellow for warnings."""
+    if level >= logging.ERROR:
+        return "red"
+    if level >= logging.WARNING:
+        return "yellow"
+    return ""
 
 
 class LogScreen(ModalScreen[None]):
@@ -34,7 +54,7 @@ class LogScreen(ModalScreen[None]):
     }
     """
 
-    def __init__(self, lines: list[str] | None = None, **kwargs: Any) -> None:
+    def __init__(self, lines: list[Any] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.lines = list(lines or [])
 
@@ -47,7 +67,15 @@ class LogScreen(ModalScreen[None]):
         if not self.lines:
             log.write("Лог пуст.")
         for line in self.lines:
-            log.write(line)
+            log.write(render_line(line))
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+def render_line(line: LogLine | str) -> Text | str:
+    """Style a buffered line; plain strings stay plain (older callers/tests)."""
+    if not isinstance(line, LogLine):
+        return line
+    style = line_style(line.level)
+    return Text(line.text, style=style) if style else line.text

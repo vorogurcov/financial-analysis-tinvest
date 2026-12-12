@@ -14,6 +14,7 @@ from scipy import stats
 import statsmodels.api as sm
 
 from tinvest.analytics.cancel import check_cancel
+from tinvest.analytics.reliability import REASON_CORRELATION, warn_small_cross_section
 from tinvest.analytics.base import Analysis
 from tinvest.analytics.distribution import assign_sector_groups
 from tinvest.charts.spec import ChartSpec
@@ -240,6 +241,18 @@ class ReturnCorrelation(Analysis[CorrelationTables]):
         self._wide = wide
         self._ticker_meta = meta
 
+        n_names = int(wide.shape[1])
+        self.reliability_note = warn_small_cross_section(
+            experiment="Корреляции",
+            n_names=n_names,
+            required=self.config.min_names_in_window,
+            reason=REASON_CORRELATION,
+        )
+        # Fewer names than the recommendation is not a hard stop: the window is
+        # evaluated on what the portfolio actually offers (at least two names,
+        # otherwise a pairwise correlation is not defined at all).
+        effective_min_names = max(2, min(self.config.min_names_in_window, n_names))
+
         pairs, pearson_matrix = _full_sample_pairs(
             wide,
             meta,
@@ -252,7 +265,7 @@ class ReturnCorrelation(Analysis[CorrelationTables]):
             wide,
             market,
             window=self.config.window,
-            min_names=self.config.min_names_in_window,
+            min_names=effective_min_names,
             min_returns=self.config.min_returns_in_window,
         )
         regimes = _regime_table(

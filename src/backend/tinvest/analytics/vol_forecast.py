@@ -24,6 +24,7 @@ from sklearn.metrics import (
 from sklearn.preprocessing import StandardScaler
 
 from tinvest.analytics.cancel import check_cancel
+from tinvest.analytics.reliability import REASON_VOL_FORECAST, warn_small_cross_section
 from tinvest.analytics.base import Analysis
 from tinvest.analytics.distribution import assign_sector_groups
 from tinvest.analytics.volume import add_volume_features
@@ -346,6 +347,15 @@ class VolatilityForecast(Analysis[VolForecastTables]):
         if self._labeled is None:
             raise RuntimeError("Call prepare() before analyze()")
 
+        # The cross-section size is a recommendation, not a gate: a smaller
+        # portfolio still trains and reports, with an explicit caveat.
+        n_tickers = int(pd.DataFrame(self._panel)["ticker"].nunique())
+        self.reliability_note = warn_small_cross_section(
+            experiment="Прогноз волатильности",
+            n_names=n_tickers,
+            required=self.config.min_tickers,
+            reason=REASON_VOL_FORECAST,
+        )
         gate_df, gate_passed, gate_values = _evaluate_gate(
             panel=self._panel,
             market=self._market,
@@ -670,8 +680,10 @@ def _evaluate_gate(
             train["y"].nunique() >= 2 and test["y"].nunique() >= 2 and len(train) > 0 and len(test) > 0
         )
 
+    # ``n_tickers`` is deliberately absent: the portfolio size is reported in
+    # ``gate_values`` and warned about in ``reliability_note``, but it no longer
+    # blocks training. The remaining five checks are still hard stops.
     checks = [
-        ("n_tickers", n_tickers, float(config.min_tickers), n_tickers >= config.min_tickers),
         (
             "n_market_days",
             n_market_days,

@@ -50,6 +50,16 @@ RUN_STATUSES: tuple[str, ...] = (
     CANCELED,
 )
 
+PORTFOLIO_SUBCOMMANDS: tuple[tuple[str, str], ...] = (
+    ("show", "Таблица активного портфеля"),
+    ("use", "Переключить чат на другой портфель"),
+    ("new", "Создать портфель"),
+    ("edit", "Изменить имя и состав"),
+    ("rename", "Переименовать активный портфель"),
+    ("add", "Добавить тикеры в активный портфель"),
+    ("remove", "Убрать тикеры из активного портфеля"),
+)
+
 OUTPUT_MODES: tuple[tuple[str, str], ...] = (
     ("data", "Только данные: карточка и сводка, без графиков"),
     ("charts", "Данные и графики в ленте"),
@@ -133,6 +143,28 @@ def _run_suggestions(runs: list[Any], query: str) -> list[Suggestion]:
     return _match(items, query)
 
 
+def _portfolio_suggestions(portfolios: list[Any], query: str) -> list[Suggestion]:
+    items: list[Suggestion] = []
+    for portfolio in portfolios:
+        name = str(getattr(portfolio, "name", "") or "")
+        if not name:
+            continue
+        count = len(getattr(portfolio, "tickers", ()) or ())
+        description = f"{count} тикеров"
+        if getattr(portfolio, "is_default", False):
+            description += " · защищён"
+        items.append(Suggestion(value=name, label=name, description=description, kind="portfolio"))
+    return _match(items, query)
+
+
+def ticker_suggestions(tickers: list[str] | tuple[str, ...], query: str) -> list[Suggestion]:
+    items = [
+        Suggestion(value=ticker, label=ticker, description="Тикер", kind="ticker")
+        for ticker in tickers
+    ]
+    return _match(items, query)
+
+
 def complete_line(
     line: str,
     *,
@@ -141,6 +173,8 @@ def complete_line(
     runs: list[Any] | None = None,
     charts: list[dict[str, Any]] | None = None,
     themes: tuple[str, ...] | None = None,
+    portfolios: list[Any] | None = None,
+    portfolio_tickers: list[str] | tuple[str, ...] | None = None,
 ) -> CompletionResult | None:
     """Return the completion for the cursor-at-end command line.
 
@@ -228,6 +262,41 @@ def complete_line(
                     ],
                     query,
                 ),
+            )
+        return CompletionResult(start, query, [])
+    if name == "portfolios":
+        return CompletionResult(start, query, [])
+    if name == "portfolio":
+        if not tail:
+            return CompletionResult(
+                start,
+                query,
+                _match(
+                    [
+                        Suggestion(
+                            value=subcommand,
+                            label=subcommand,
+                            description=description,
+                            kind="subcommand",
+                            suffix=" ",
+                        )
+                        for subcommand, description in PORTFOLIO_SUBCOMMANDS
+                    ],
+                    query,
+                ),
+            )
+        subcommand = tail[0].lower()
+        if subcommand in {"use", "edit", "rename"}:
+            return CompletionResult(
+                start, query, _portfolio_suggestions(portfolios or [], query)
+            )
+        if subcommand in {"add", "remove"}:
+            return CompletionResult(
+                start, query, ticker_suggestions(portfolio_tickers or [], query)
+            )
+        if subcommand == "new" and len(tail) >= 2:
+            return CompletionResult(
+                start, query, ticker_suggestions(portfolio_tickers or [], query)
             )
         return CompletionResult(start, query, [])
     if name in {"params", "set"}:

@@ -192,6 +192,11 @@ def test_demo_run_renders_card_summary_and_output_modes(tmp_path) -> None:
             assert card.run.mode == "demo"
             assert card.run.experiment == "volume"
             assert card.run.summary["n_tickers"] == 3
+            # Every run carries the materialized portfolio snapshot.
+            from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
+
+            assert card.run.sample["portfolio"]["id"] == "default"
+            assert card.run.sample["portfolio"]["tickers"] == list(DEFAULT_PORTFOLIO_TICKERS)
             assert card.run.charts
             # Data mode is the default: the card carries charts but hides them.
             assert card._show_charts() is False

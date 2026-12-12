@@ -93,5 +93,11 @@ def test_return_jump_is_not_part_of_the_identity(make_bundle) -> None:
     # Only key.return_jump differs; the panel/market bytes are identical.
     from tinvest.execution.sample import SampleKey
 
-    other_key = SampleKey(0, 0, 0, 0.9, False)
+    other_key = SampleKey(
+        lookback_days=0,
+        min_bars=0,
+        return_jump=0.9,
+        refresh=False,
+        tickers=("AAA",),
+    )
     assert sample_content_id(_replace(bundle, key=other_key)) == sample_content_id(bundle)

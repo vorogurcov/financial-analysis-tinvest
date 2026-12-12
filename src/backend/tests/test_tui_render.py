@@ -208,3 +208,33 @@ def test_demo_payloads_render_end_to_end(experiment: str) -> None:
     assert payload["charts"]
     for chart in payload["charts"]:
         assert _render(render_chart(chart, width=80, height=18), width=80).strip()
+
+
+def test_demo_sample_meta_reflects_the_portfolio() -> None:
+    from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
+    from tinvest.tui.demo import demo_run_experiment
+
+    default = demo_run_experiment(experiment="volume", token="", params={}, sample={})
+    assert default["sample_meta"]["portfolio"]["id"] == "default"
+    assert default["sample_meta"]["n_tickers"] == len(DEFAULT_PORTFOLIO_TICKERS) == 15
+    assert default["sample_meta"]["n_rows"] == 15 * 720
+    assert default["summary"]["n_tickers"] == 15
+
+    custom = demo_run_experiment(
+        experiment="distribution",
+        token="",
+        params={},
+        sample={"portfolio": {"id": "x", "name": "мой", "tickers": ["sber", "gazp"]}},
+    )
+    assert custom["sample_meta"]["portfolio"] == {
+        "id": "x",
+        "name": "мой",
+        "tickers": ["SBER", "GAZP"],
+    }
+    assert custom["sample_meta"]["n_tickers"] == 2
+    assert custom["summary"]["n_tickers"] == 2
+
+    # A hypotheses summary is a list and must be left untouched.
+    hypotheses = demo_run_experiment(experiment="hypotheses", token="", params={}, sample={})
+    assert isinstance(hypotheses["summary"], list)
+    assert hypotheses["sample_meta"]["n_tickers"] == 15

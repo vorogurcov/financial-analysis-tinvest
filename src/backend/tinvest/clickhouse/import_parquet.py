@@ -39,6 +39,7 @@ from tinvest.clickhouse.reader import count_rows
 from tinvest.common.cancel import RunCancelled
 from tinvest.common.paths import project_root
 from tinvest.execution.sample import SampleBundle, SampleKey
+from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
 from tinvest.research.panel import equal_weight_market, load_panel
 from tinvest.research.universe import read_universe
 
@@ -105,7 +106,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     market = equal_weight_market(panel)
     bundle = SampleBundle(
-        key=SampleKey(0, 0, 0, args.return_jump, False),
+        key=SampleKey(
+            lookback_days=0,
+            min_bars=0,
+            return_jump=args.return_jump,
+            refresh=False,
+            tickers=DEFAULT_PORTFOLIO_TICKERS,
+        ),
         universe=universe,
         panel=panel,
         market=market,
