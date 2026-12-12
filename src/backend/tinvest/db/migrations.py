@@ -60,4 +60,12 @@ _INDEXES: Final = (
 #: ``run_metrics`` only when aggregate queries over metrics appear.
 MIGRATIONS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("0001_runs", (RUNS_TABLE, *_INDEXES)),
+    (
+        "0002_run_chat_id",
+        (
+            "ALTER TABLE runs ADD COLUMN IF NOT EXISTS chat_id TEXT",
+            "CREATE INDEX IF NOT EXISTS runs_chat_id_idx "
+            "ON runs (chat_id, created_at DESC)",
+        ),
+    ),
 )

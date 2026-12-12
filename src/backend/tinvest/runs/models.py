@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 QUEUED = "queued"
 PREPARING_SAMPLE = "preparing_sample"
@@ -55,6 +55,11 @@ def parse_dt(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _optional_str(value: object) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
 def json_safe(value: Any) -> Any:
     """Convert values that strict JSON cannot represent.
 
@@ -92,6 +97,9 @@ class Run:
     params: dict[str, Any] = field(default_factory=dict)
     sample: dict[str, Any] | None = None
     mode: str = LIVE_MODE
+    #: Chat that owns the run. ``None`` for API-created runs, which are not
+    #: shown in any session and never inherit a chat context.
+    chat_id: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     sample_fingerprint: str | None = None
@@ -124,6 +132,7 @@ class Run:
             "params": self.params,
             "sample": self.sample,
             "mode": self.mode,
+            "chat_id": self.chat_id,
             "sample_fingerprint": self.sample_fingerprint,
             "sample_meta": self.sample_meta,
             "git_branch": self.git_branch,
@@ -159,6 +168,9 @@ class Run:
             sample=dict(data["sample"]) if isinstance(data.get("sample"), dict) else None,
             # Older run.json files predate demo/live separation.
             mode=str(data.get("mode") or LIVE_MODE),
+            # Older run.json files predate chat ownership; such runs stay
+            # unowned and are ignored by the sessions screen.
+            chat_id=_optional_str(data.get("chat_id")),
             started_at=parse_dt(data.get("started_at")),
             finished_at=parse_dt(data.get("finished_at")),
             sample_fingerprint=data.get("sample_fingerprint"),

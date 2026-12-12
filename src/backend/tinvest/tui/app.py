@@ -27,7 +27,7 @@ from tinvest.common.paths import project_root
 from tinvest.portfolios.controller import PortfolioController
 from tinvest.portfolios.models import DEFAULT_PORTFOLIO_ID, Portfolio
 from tinvest.portfolios.store import PortfolioStore
-from tinvest.runs.models import ERROR, Run
+from tinvest.runs.models import ERROR, QUEUED, Run
 from tinvest.runs.service import RunService
 from tinvest.tui.chats import Chat, ChatController, ChatEntry, ChatStore
 from tinvest.tui.commands.completion import (
@@ -42,7 +42,7 @@ from tinvest.tui.commands.registry import (
     parse_command,
     suggest_command,
 )
-from tinvest.tui.controllers.runs import RunController
+from tinvest.tui.controllers.runs import ChatRunState, RunController
 from tinvest.tui.controllers.transcript import (
     SearchHit,
     command_entry,
@@ -64,6 +64,7 @@ from tinvest.tui.params import (
     split_key,
     suggest_key,
 )
+from tinvest.tui.render import summary_lines
 from tinvest.tui.settings import OUTPUT_MODES, SettingsStore
 from tinvest.tui.theme import (
     THEME_CHOICES,
@@ -74,7 +75,6 @@ from tinvest.tui.theme import (
     theme_choices,
 )
 from tinvest.tui.widgets.chat_picker import ChatAction, ChatPicker
-from tinvest.tui.widgets.choice_picker import Choice, ChoicePicker
 from tinvest.tui.widgets.composer import Composer
 from tinvest.tui.widgets.confirm import ConfirmScreen
 from tinvest.tui.widgets.experiment_picker import ExperimentPicker
@@ -86,7 +86,7 @@ from tinvest.tui.widgets.portfolio_form import PortfolioFormScreen
 from tinvest.tui.widgets.portfolio_picker import PortfolioAction, PortfolioPicker
 from tinvest.tui.widgets.run_card import EXPLICIT_CHART_HEIGHT, INLINE_CHART_HEIGHT, RunCard
 from tinvest.tui.widgets.search_modal import SearchScreen
-from tinvest.tui.widgets.settings_modal import SettingsResult, SettingsScreen
+from tinvest.tui.widgets.settings_modal import SettingsScreen
 from tinvest.tui.widgets.status_line import StatusLine
 from tinvest.tui.widgets.suggestion_list import SuggestionList
 from tinvest.tui.widgets.transcript import Transcript
@@ -174,6 +174,7 @@ class TinvestTui(App[None]):
         Binding("f1", "help", "Справка", show=False),
         Binding("up", "palette_up", "", show=False, priority=True),
         Binding("down", "palette_down", "", show=False, priority=True),
+        Binding("left", "open_sessions", "", show=False, priority=True),
         Binding("tab", "complete", "", show=False, priority=True),
         Binding("escape", "escape", "", show=False, priority=True),
         Binding("question_mark", "question_help", "", show=False, priority=True),
@@ -237,6 +238,7 @@ class TinvestTui(App[None]):
         self._highlighted_entry: int | None = None
         self._quit_armed_at = 0.0
         self._recovered = 0
+        self._poll_error_reported = False
 
     # ------------------------------------------------------------------
     # layout
@@ -259,10 +261,16 @@ class TinvestTui(App[None]):
             self._recovered = self.service.recover()
         except Exception as exc:  # noqa: BLE001 — a DB outage must not crash the UI
             self.write_log(f"Не удалось восстановить историю: {exc}")
+        try:
+            # Queued runs survived the restart; resume them in FIFO order.
+            self.service.advance()
+        except Exception as exc:  # noqa: BLE001 — a read error must not block the UI
+            self.write_log(f"Не удалось продолжить очередь: {exc}")
         chat = self.chats.open_last(chat_id=self.initial_chat_id or self.settings.last_chat_id)
         self._remember_chat(chat)
         await self._after_chat_open(chat, initial=True)
         self.query_one(Composer).focus()
+        self._start_polling()
         self._update_status()
 
     def on_unmount(self) -> None:
@@ -366,6 +374,13 @@ class TinvestTui(App[None]):
         widgets = [self._widget_for(entry, index) for index, entry in enumerate(chat.entries)]
         await self.transcript.rebuild(widgets)
         self._highlighted_entry = None
+        # Returning to a chat must resume progress for runs that stayed alive
+        # while another chat was open.
+        for entry in chat.entries:
+            if entry.kind == "run" and entry.run_id:
+                run = self.service.get(entry.run_id)
+                if run is not None and not run.is_terminal:
+                    self.run_controller.watch(run)
 
     async def _add_entry(self, entry: ChatEntry) -> int:
         chat = self.chats.current
@@ -541,8 +556,17 @@ class TinvestTui(App[None]):
             "search_previous",
             "page_up",
             "page_down",
+            "open_sessions",
         }:
             return False
+        if action == "open_sessions":
+            # ``←`` only navigates when there is nothing to edit. With text in
+            # the composer the unhandled key falls through to Input, which
+            # moves the caret as usual.
+            composer = self.safe_query(Composer)
+            return bool(
+                composer is not None and composer.has_focus and not composer.value
+            )
         if action in {"palette_up", "palette_down"}:
             return self._palette_visible() or self._composer_focused()
         if action == "complete":
@@ -717,14 +741,22 @@ class TinvestTui(App[None]):
     def action_question_help(self) -> None:
         self.action_help()
 
+    def action_open_sessions(self) -> None:
+        """``←`` on an empty composer: the session screen is the analog of /bg."""
+        self._open_chat_picker()
+
     def action_interrupt(self) -> None:
-        if self.run_controller.is_active:
-            if self.run_controller.cancel_requested:
-                self.queue_message("warn", "Отмена уже запрошена; прогон остановится после текущего шага.")
-                return
-            if self.run_controller.cancel():
-                self._mark_cancelling()
-                return
+        # A mouse selection wins over every Ctrl+C role: copy, don't cancel or
+        # clear. Terminal users expect Ctrl+C to mean "copy" while text is
+        # highlighted. Textual exposes the selection through the active screen.
+        selected = self.screen.get_selected_text()
+        if selected:
+            self.copy_to_clipboard(selected)
+            self.notify("Скопировано в буфер обмена", timeout=1.5)
+            return
+        chat = self.chats.current
+        if chat is not None and self._cancel_runs_for_chat(chat.id, announce=True):
+            return
         composer = self.safe_query(Composer)
         if composer is not None and composer.value:
             composer.value = ""
@@ -736,22 +768,37 @@ class TinvestTui(App[None]):
             self.exit()
             return
         self._quit_armed_at = now
-        self.queue_message("warn", "Нажмите Ctrl+C ещё раз в течение 2 секунд, чтобы выйти.")
+        # Transient toast: the first Ctrl+C must not write a warning into the
+        # persisted transcript, and the hint has to vanish by itself when the
+        # second press never comes.
+        self.notify(
+            "Нажмите Ctrl+C ещё раз в течение 2 секунд, чтобы выйти.",
+            severity="warning",
+            timeout=2,
+        )
 
     def action_quit_app(self) -> None:
         self._confirm_exit()
 
     def _confirm_exit(self) -> None:
         run = self.run_controller.active()
-        if run is None:
+        queued = len(self.run_controller.queued())
+        if run is None and queued == 0:
             self.chats.flush()
             self.exit()
             return
+        if run is not None:
+            text = (
+                f"Выйти? Активный прогон #{run.id[:8]} будет прерван, "
+                "очередь сохранится до следующего запуска"
+            )
+            text += f" ({queued} в очереди)." if queued else "."
+        else:
+            text = (
+                f"Выйти? В очереди {queued}; прогоны сохранятся до следующего запуска."
+            )
         self.push_screen(
-            ConfirmScreen(
-                f"Выйти? Прогон #{run.id[:8]} будет помечен прерванным при следующем запуске.",
-                confirm_label="Выйти",
-            ),
+            ConfirmScreen(text, confirm_label="Выйти"),
             self._on_exit_confirmed,
         )
 
@@ -770,29 +817,40 @@ class TinvestTui(App[None]):
         return None
 
     def _on_run_update(self, run: Run) -> None:
-        card = self._card_for(run.id)
-        if card is not None:
-            card.set_run(run)
-            card.cancel_requested = self.run_controller.cancel_requested
-            card.refresh_render()
+        chat = self.chats.current
+        if chat is not None and run.chat_id == chat.id:
+            card = self._card_for(run.id)
+            if card is not None:
+                card.set_run(run)
+                card.cancel_requested = run.id in self.run_controller.cancel_requested_ids
+                card.refresh_render()
         self._update_status()
 
     def _on_run_finish(self, run: Run) -> None:
-        self._stop_polling()
-        card = self._card_for(run.id)
-        if card is not None:
-            card.set_run(run)
-            card.cancel_requested = False
-            card.refresh_render()
         chat = self.chats.current
-        if chat is not None:
+        if chat is not None and run.chat_id == chat.id:
+            card = self._card_for(run.id)
+            if card is not None:
+                card.set_run(run)
+                card.cancel_requested = False
+                card.refresh_render()
             self.chats.touch()
+        elif chat is not None and run.chat_id is not None:
+            # A background run must report back to whatever chat is open now;
+            # its own card is rebuilt with the final status when visited.
+            name = self.chats.name_of(run.chat_id) or run.chat_id[:8]
+            self.queue_message(
+                "info",
+                f"«{name}»: {run.experiment} — {status_label(run.status)}",
+            )
         self._update_status()
         if run.status == ERROR:
             first_line = (run.error or "").strip().splitlines()
             logger.info("Run %s failed: %s", run.id[:8], first_line[0] if first_line else "unknown")
 
     def _start_polling(self) -> None:
+        # The timer lives for the whole app: a queued run must be picked up even
+        # when the chat that started it is no longer open.
         if self._poll_timer is None:
             self._poll_timer = self.set_interval(0.3, self._poll_tick)
 
@@ -803,48 +861,103 @@ class TinvestTui(App[None]):
 
     def _poll_tick(self) -> None:
         try:
-            run = self.run_controller.poll()
+            self.run_controller.poll()
         except Exception as exc:  # noqa: BLE001 — a read error must not kill the UI
-            self._stop_polling()
-            logger.exception("Failed to poll the active run")
-            self.queue_message("error", f"Не удалось прочитать статус прогона: {exc}")
+            logger.exception("Failed to poll runs")
+            if not self._poll_error_reported:
+                self._poll_error_reported = True
+                self.queue_message("error", f"Не удалось прочитать статус прогона: {exc}")
             return
-        if run is None and not self.run_controller.is_active:
-            self._stop_polling()
+        self._poll_error_reported = False
         self._update_status()
 
     def on_transcript_scroll(self) -> None:
         self._update_status()
 
-    def _mark_cancelling(self) -> None:
-        card = self._card_for(self.run_controller.active_id or "")
+    def _mark_cancelling(self, run: Run) -> None:
+        card = self._card_for(run.id)
         if card is not None:
             card.cancel_requested = True
             card.refresh_render()
         self._update_status()
         self.queue_message("info", "Останавливаю после текущего шага…")
 
+    def _cancel_runs_for_chat(self, chat_id: str, *, announce: bool = True) -> bool:
+        """Cancel the active or queued runs of one chat, never another chat's."""
+        active = self.run_controller.active()
+        if active is not None and active.chat_id == chat_id:
+            if active.id in self.run_controller.cancel_requested_ids:
+                if announce:
+                    self.queue_message(
+                        "warn",
+                        "Отмена уже запрошена; прогон остановится после текущего шага.",
+                    )
+                return True
+            if self.run_controller.cancel(active.id):
+                self._mark_cancelling(active)
+                return True
+            return False
+        queued = self.run_controller.queued_for(chat_id)
+        if not queued:
+            return False
+        canceled = [run for run in queued if self.run_controller.cancel(run.id)]
+        if announce:
+            if canceled:
+                self.queue_message("info", f"Отменено до запуска: {len(canceled)}.")
+            else:
+                self.queue_message("warn", "Не удалось отменить прогоны в очереди.")
+        self._update_status()
+        return bool(canceled)
+
     # ------------------------------------------------------------------
     # status
+
+    def _run_states(self) -> dict[str, ChatRunState]:
+        """Per-chat run summary for the sessions screen."""
+        states: dict[str, ChatRunState] = {}
+        active = self.run_controller.active()
+        if active is not None and active.chat_id:
+            states[active.chat_id] = ChatRunState(active=active)
+        for run in self.run_controller.queued():
+            if not run.chat_id:
+                continue
+            current = states.get(run.chat_id) or ChatRunState()
+            states[run.chat_id] = ChatRunState(
+                active=current.active, queued=current.queued + 1
+            )
+        return states
 
     def _update_status(self) -> None:
         status = self.safe_query(StatusLine)
         chat = self.chats.current
         if status is None or chat is None:
             return
-        run = self.run_controller.active()
+        active = self.run_controller.active()
+        current_active = active if active is not None and active.chat_id == chat.id else None
+        background = None
+        if active is not None and active.chat_id != chat.id:
+            name = self.chats.name_of(active.chat_id) if active.chat_id else None
+            background = f"фон: {name or '—'} {active.experiment}"
+        queued = len(self.run_controller.queued_for(chat.id))
+        cancelling = bool(
+            current_active is not None
+            and current_active.id in self.run_controller.cancel_requested_ids
+        )
         transcript = self.safe_query(Transcript)
         status.set_state(
             chat=chat.name,
             experiment=chat.experiment_id,
             portfolio=f"портфель: {self._active_portfolio().name}",
-            run=run,
+            run=current_active,
+            queued=queued,
+            background=background,
             output_mode=self.settings.output_mode,
             theme=display_theme(self.theme),
-            cancelling=self.run_controller.cancel_requested,
+            cancelling=cancelling,
             new_entries=bool(transcript is not None and not transcript.at_bottom),
         )
-        self.sub_title = f"{chat.name} · {mode_label(self.run_controller.active().mode if run else self.default_mode)} · {self.settings.output_mode}"
+        mode_source = current_active.mode if current_active is not None else self.default_mode
+        self.sub_title = f"{chat.name} · {mode_label(mode_source)} · {self.settings.output_mode}"
 
     def safe_query(self, selector: Any) -> Any:
         try:
@@ -897,9 +1010,6 @@ class TinvestTui(App[None]):
     # run start
 
     async def _start_run(self, experiment_id: str, mode: str | None) -> None:
-        if self.run_controller.is_active:
-            await self._message("warn", "Уже выполняется прогон. /stop или дождитесь завершения.")
-            return
         effective = mode or self.default_mode
         if effective == "live" and not self.token:
             await self._message(
@@ -927,12 +1037,13 @@ class TinvestTui(App[None]):
             "portfolio": self.portfolios.materialize(self._active_portfolio()),
         }
         try:
-            run = self.run_controller.start(
+            run = self.run_controller.enqueue(
                 experiment=experiment_id,
                 token=self.token or "",
                 params=params,
                 sample=sample,
                 mode=effective,
+                chat_id=chat.id,
             )
         except (RuntimeError, ValueError) as exc:
             await self._message("error", f"Не удалось запустить: {exc}")
@@ -941,20 +1052,13 @@ class TinvestTui(App[None]):
         card = self._card_for(run.id)
         if card is not None:
             card.set_run(run)
-        self._start_polling()
+        # Starting an experiment is an explicit "show me this" action: follow
+        # the new card even if the feed was scrolled up before.
+        self.transcript.follow_bottom()
         self._update_status()
 
     # ------------------------------------------------------------------
     # chat actions
-
-    def _blocked_by_active(self, action: str) -> bool:
-        if not self.run_controller.is_active:
-            return False
-        self.queue_message(
-            "warn",
-            f"Нельзя {action}, пока идёт прогон. Сначала /stop или дождитесь завершения.",
-        )
-        return True
 
     def _on_chat_action(self, action: ChatAction | None) -> None:
         if action is None:
@@ -963,16 +1067,12 @@ class TinvestTui(App[None]):
         self.run_worker(self._apply_chat_action(action), group="chat", exclusive=False)
 
     async def _apply_chat_action(self, action: ChatAction) -> None:
-        if action.kind in {"switch", "new"} and self._blocked_by_active("переключить чат"):
-            self._refocus()
-            return
         if action.kind == "switch" and action.chat_id:
             chat = self.chats.switch(action.chat_id)
             if chat is None:
                 await self._message("error", "Чат не найден.")
                 return
             await self._after_chat_open(chat)
-            await self._message("info", f"Открыт чат «{chat.name}».")
         elif action.kind == "new":
             chat = self.chats.create(action.name)
             await self._after_chat_open(chat)
@@ -997,8 +1097,6 @@ class TinvestTui(App[None]):
     # commands: chats
 
     async def cmd_new(self, parsed: ParsedCommand) -> None:
-        if self._blocked_by_active("создать новый чат"):
-            return
         name = " ".join(parsed.args).strip() or None
         chat = self.chats.create(name)
         await self._after_chat_open(chat)
@@ -1006,9 +1104,17 @@ class TinvestTui(App[None]):
 
     async def cmd_chats(self, parsed: ParsedCommand) -> None:
         del parsed
+        self._open_chat_picker()
+
+    def _open_chat_picker(self) -> None:
         current = self.chats.current
         self.push_screen(
-            ChatPicker(self.chat_store.list(), current_id=current.id if current else None),
+            ChatPicker(
+                self.chat_store.list(),
+                current_id=current.id if current else None,
+                runs_by_chat=self._run_states(),
+                state_provider=self._run_states,
+            ),
             self._on_chat_action,
         )
 
@@ -1455,17 +1561,53 @@ class TinvestTui(App[None]):
             await self._start_run(experiment_id, "demo")
 
     async def cmd_stop(self, parsed: ParsedCommand) -> None:
-        del parsed
-        if not self.run_controller.is_active:
-            await self._message("warn", "Активного прогона нет.")
+        chat = self.chats.current
+        if parsed.args:
+            run, error = self.run_controller.find(parsed.args[0])
+            if error or run is None:
+                await self._message("error", error or "Прогон не найден.")
+                return
+            if run.is_terminal:
+                await self._message("warn", f"Прогон #{run.id[:8]} уже завершён.")
+                return
+            if run.id in self.run_controller.cancel_requested_ids:
+                await self._message("info", "Отмена уже запрошена.")
+                return
+            was_queued = run.status == QUEUED
+            if not self.run_controller.cancel(run.id):
+                await self._message("warn", "Не удалось отменить: прогон уже завершается.")
+                return
+            refreshed = self.run_controller.get(run.id) or run
+            if was_queued:
+                await self._message("info", f"Прогон #{refreshed.id[:8]} отменён до запуска.")
+            else:
+                self._mark_cancelling(refreshed)
             return
-        if self.run_controller.cancel_requested:
-            await self._message("info", "Отмена уже запрошена.")
+        if chat is None:
             return
-        if self.run_controller.cancel():
-            self._mark_cancelling()
+        active = self.run_controller.active()
+        if active is not None and active.chat_id == chat.id:
+            if active.id in self.run_controller.cancel_requested_ids:
+                await self._message("info", "Отмена уже запрошена.")
+                return
+            if self.run_controller.cancel(active.id):
+                self._mark_cancelling(active)
+            else:
+                await self._message("warn", "Не удалось запросить отмену: прогон уже завершается.")
+            return
+        queued = self.run_controller.queued_for(chat.id)
+        if queued:
+            canceled = [run for run in queued if self.run_controller.cancel(run.id)]
+            if canceled:
+                await self._message("info", f"Отменено до запуска: {len(canceled)}.")
+            else:
+                await self._message("warn", "Не удалось отменить прогоны в очереди.")
+            self._update_status()
+            return
+        if active is not None:
+            await self._message("warn", "В этом чате нет прогонов; активен прогон другого чата.")
         else:
-            await self._message("warn", "Не удалось запросить отмену: прогон уже завершается.")
+            await self._message("warn", "Активного прогона нет.")
 
     async def cmd_history(self, parsed: ParsedCommand) -> None:
         experiment = parsed.flags.get("experiment")
@@ -1532,6 +1674,9 @@ class TinvestTui(App[None]):
             return
         for index, entry in enumerate(chat.entries):
             if entry.kind == "run" and entry.run_id == run_id:
+                run = self.service.get(run_id)
+                if run is not None and not run.is_terminal:
+                    self.run_controller.watch(run)
                 if charts:
                     self._forced_charts.add(run_id)
                     card = self._card_for(run_id)
@@ -1546,6 +1691,8 @@ class TinvestTui(App[None]):
             await self._message("error", "Прогон не найден.")
             return
         await self._add_entry(run_entry(run.id, run.mode))
+        if not run.is_terminal:
+            self.run_controller.watch(run)
         if charts:
             self._forced_charts.add(run_id)
             card = self._card_for(run_id)
@@ -1560,6 +1707,16 @@ class TinvestTui(App[None]):
             for entry in reversed(chat.entries):
                 if entry.kind == "run" and entry.run_id:
                     return entry.run_id
+        return None
+
+    def _last_chat_run_id(self) -> str | None:
+        """The newest run that belongs to the open chat, not another session."""
+        chat = self.chats.current
+        if chat is None:
+            return None
+        for entry in reversed(chat.entries):
+            if entry.kind == "run" and entry.run_id:
+                return entry.run_id
         return None
 
     async def _open_run_command(self, parsed: ParsedCommand, *, charts: bool) -> None:
@@ -1585,6 +1742,29 @@ class TinvestTui(App[None]):
 
     async def cmd_charts(self, parsed: ParsedCommand) -> None:
         await self._open_run_command(parsed, charts=True)
+
+    async def cmd_copy(self, parsed: ParsedCommand) -> None:
+        if parsed.args:
+            await self._message("error", "Использование: /copy")
+            return
+        run_id = self._last_chat_run_id()
+        if run_id is None:
+            await self._message("error", "В этом чате ещё нет прогонов.")
+            return
+        run = self.service.get(run_id)
+        if run is None:
+            await self._message("error", "Прогон не найден.")
+            return
+        lines = summary_lines(run.summary)
+        if not lines:
+            await self._message(
+                "warn",
+                f"У прогона #{run_id[:8]} нет результатов ({status_label(run.status)}).",
+            )
+            return
+        self.copy_to_clipboard("\n".join(lines))
+        # Copying is not a chat event: a transient toast is enough.
+        self.notify(f"Результаты прогона #{run_id[:8]} скопированы", timeout=2)
 
     async def cmd_clone(self, parsed: ParsedCommand) -> None:
         if not parsed.args:
@@ -1653,66 +1833,77 @@ class TinvestTui(App[None]):
                 return
             await self._message("error", "Использование: /settings [output data|charts]")
             return
+        self._open_settings()
+
+    def _open_settings(self, *, focus: str = "output") -> None:
         self.push_screen(
             SettingsScreen(
                 output_mode=self.settings.output_mode,
                 theme=display_theme(self.theme),
+                focus=focus,
             ),
-            self._on_settings_saved,
+            self._refocus,
         )
 
-    async def _on_settings_saved(self, result: SettingsResult | None) -> None:
-        if result is None:
-            self._refocus()
-            return
-        await self._set_output_mode(result.output_mode, quiet=True)
-        await self._apply_theme(result.theme, quiet=True)
-        await self._message(
-            "info",
-            f"Настройки: вывод {self.settings.output_mode}, тема {self.settings.theme}.",
-        )
-        self._refocus()
+    # ------------------------------------------------------------------
+    # settings application
+    #
+    # The settings screen runs synchronously and autosaves: it cannot await a
+    # message being added to the feed. These ``*_now`` methods do the real
+    # work; the async wrappers only add user-facing messages for commands.
 
-    async def _set_output_mode(self, mode: str, *, quiet: bool = False) -> None:
+    def set_output_mode_now(self, mode: str) -> bool:
         cleaned = mode.strip().lower()
         if cleaned not in OUTPUT_MODES:
-            await self._message("error", "Режим вывода: data или charts.")
-            return
+            return False
         self.settings.output_mode = cleaned
         try:
             self.settings_store.save(self.settings)
-        except OSError as exc:
-            await self._message("warn", f"Не удалось сохранить настройки: {exc}")
+        except OSError:
+            logger.warning("Could not persist TUI settings", exc_info=True)
         if cleaned == "data":
             # Data mode is authoritative: it hides charts even when /charts was
             # used explicitly. /charts can bring them back for this session.
             self._forced_charts.clear()
-        for card in self.query_one(Transcript).cards():
-            if cleaned == "data":
-                card.set_force_charts(False)
-            card.set_output_mode(cleaned)
+        transcript = self.safe_query(Transcript)
+        if transcript is not None:
+            for card in transcript.cards():
+                if cleaned == "data":
+                    card.set_force_charts(False)
+                card.set_output_mode(cleaned)
         self._update_status()
-        if not quiet:
-            await self._message("info", f"Режим вывода: {cleaned}.")
+        return True
 
-    async def _apply_theme(self, name: str, *, quiet: bool = False) -> None:
+    def set_theme_now(self, name: str) -> bool:
         cleaned = name.strip().lower()
         valid = set(THEME_CHOICES) | set(theme_choices())
         if cleaned not in valid:
+            return False
+        self.theme = normalize_theme(cleaned)
+        self.settings.theme = cleaned
+        try:
+            self.settings_store.save(self.settings)
+        except OSError:
+            logger.warning("Could not persist TUI settings", exc_info=True)
+        self._update_status()
+        return True
+
+    async def _set_output_mode(self, mode: str, *, quiet: bool = False) -> None:
+        if not self.set_output_mode_now(mode):
+            await self._message("error", "Режим вывода: data или charts.")
+            return
+        if not quiet:
+            await self._message("info", f"Режим вывода: {self.settings.output_mode}.")
+
+    async def _apply_theme(self, name: str, *, quiet: bool = False) -> None:
+        if not self.set_theme_now(name):
             await self._message(
                 "error",
                 f"Неизвестная тема: {name}. Доступно: {', '.join(THEME_CHOICES)}.",
             )
             return
-        self.theme = normalize_theme(cleaned)
-        self.settings.theme = cleaned
-        try:
-            self.settings_store.save(self.settings)
-        except OSError as exc:
-            await self._message("warn", f"Не удалось сохранить настройки: {exc}")
-        self._update_status()
         if not quiet:
-            await self._message("info", f"Тема: {cleaned}.")
+            await self._message("info", f"Тема: {self.settings.theme}.")
 
     async def cmd_theme(self, parsed: ParsedCommand) -> None:
         if parsed.args:
@@ -1731,22 +1922,7 @@ class TinvestTui(App[None]):
                 return
             await self._apply_theme(parsed.args[0])
             return
-        self.push_screen(
-            ChoicePicker(
-                "Тема",
-                [
-                    Choice(value=name, label=name, description="Нативная тема Textual")
-                    for name in THEME_CHOICES
-                ],
-                current=self.settings.theme,
-            ),
-            self._on_theme_picked,
-        )
-
-    async def _on_theme_picked(self, name: str | None) -> None:
-        if name:
-            await self._apply_theme(name)
-        self._refocus()
+        self._open_settings(focus="theme")
 
     async def cmd_search(self, parsed: ParsedCommand) -> None:
         initial = " ".join(parsed.args)
@@ -1765,6 +1941,8 @@ class TinvestTui(App[None]):
         if chat is None:
             return
         active = self.run_controller.active()
+        active_for_chat = self.run_controller.active_for(chat.id)
+        queued_for_chat = self.run_controller.queued_for(chat.id)
         portfolio = self._active_portfolio()
         rows = [
             ["чат", f"{chat.name} ({chat.id[:8]})"],
@@ -1773,7 +1951,21 @@ class TinvestTui(App[None]):
             ["портфелей", str(len(self.portfolios.list()))],
             ["выборка", ", ".join(f"{key}={value}" for key, value in chat.sample.items())],
             ["параметры", ", ".join(f"{key}={value}" for key, value in chat.params.items())],
-            ["прогон", f"#{active.id[:8]} · {status_label(active.status)}" if active else "нет"],
+            [
+                "прогон",
+                f"#{active.id[:8]} · {status_label(active.status)}" if active else "нет",
+            ],
+            [
+                "прогон чата",
+                f"#{active_for_chat.id[:8]} · {status_label(active_for_chat.status)}"
+                if active_for_chat
+                else "нет",
+            ],
+            [
+                "в очереди чата",
+                ", ".join(f"#{run.id[:8]} {run.experiment}" for run in queued_for_chat)
+                or "нет",
+            ],
             ["режим по умолчанию", self.default_mode],
             ["вывод", self.settings.output_mode],
             ["тема", self.theme],

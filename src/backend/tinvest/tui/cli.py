@@ -70,6 +70,9 @@ def build_service(
         store=store,
         runners=runners,
         mode="demo" if demo else "live",
+        # A queued live run that outlived a restart has no in-memory token;
+        # re-read it from the environment (and .env) when it is advanced.
+        token_provider=lambda: load_token() or "",
     )
     return service, state_dir
 

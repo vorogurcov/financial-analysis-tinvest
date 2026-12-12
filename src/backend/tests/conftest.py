@@ -43,6 +43,7 @@ def _isolate_run_store_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "tinvest.runs.store",
         "tinvest.tui.cli",
         "tinvest.clickhouse.config",
+        "tinvest.api.app",
     ):
         monkeypatch.setattr(f"{module}.load_dotenv", lambda *args, **kwargs: None)
     yield

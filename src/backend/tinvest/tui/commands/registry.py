@@ -145,8 +145,8 @@ COMMANDS: tuple[Command, ...] = (
     ),
     Command(
         "stop",
-        "Отменить активный прогон",
-        "/stop",
+        "Отменить прогон текущего чата или указанный (включая очередь)",
+        "/stop [id]",
         aliases=("cancel",),
         category="runs",
         handler="cmd_stop",
@@ -173,6 +173,13 @@ COMMANDS: tuple[Command, ...] = (
         category="runs",
         handler="cmd_clone",
     ),
+    Command(
+        "copy",
+        "Скопировать результаты последнего прогона: метрика — значение",
+        "/copy",
+        category="runs",
+        handler="cmd_copy",
+    ),
     # view
     Command(
         "summary",
@@ -197,15 +204,15 @@ COMMANDS: tuple[Command, ...] = (
     ),
     Command(
         "theme",
-        "Тема: status, пикер или имя",
+        "Тема: status, экран настроек или имя",
         "/theme [name|status]",
         category="view",
         handler="cmd_theme",
     ),
     Command(
         "settings",
-        "Настройки: режим вывода data/charts и тема",
-        "/settings [output data|charts]",
+        "Строчный экран настроек с автосохранением",
+        "/settings [output data|charts|theme <name>]",
         category="view",
         handler="cmd_settings",
     ),

@@ -60,9 +60,11 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
     manager = run_service or run_manager
     # Close runs left behind by a previous API process so history does not show
     # a permanently "running" job after a restart. A read-only file history
-    # must not prevent the API from starting.
+    # must not prevent the API from starting. Queued runs are left intact and
+    # the queue then resumes them in FIFO order.
     try:
         manager.recover()
+        manager.advance()
     except Exception:
         if _recovery_is_fatal(manager):
             raise
@@ -109,7 +111,9 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"run_id": record.id}
+        # A second request while one run is executing is accepted and queued:
+        # the caller can poll the status like for any other run.
+        return {"run_id": record.id, "status": record.status}
 
     @app.get("/api/runs")
     def list_runs(
@@ -147,7 +151,7 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
         if not manager.cancel(run_id):
             raise HTTPException(
                 status_code=409,
-                detail="Run is not active and cannot be cancelled",
+                detail="Run is not active or queued and cannot be cancelled",
             )
         return {"run_id": run_id, "canceled": True}
 

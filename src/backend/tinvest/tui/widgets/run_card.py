@@ -79,6 +79,8 @@ class RunCard(Static):
         self.chart_height = chart_height
         self.entry_index = entry_index
         self.cancel_requested = cancel_requested
+        # Only the newest card explains where the hidden charts are.
+        self.show_charts_hint = False
 
     # ------------------------------------------------------------------
     # public API
@@ -89,6 +91,12 @@ class RunCard(Static):
 
     def set_output_mode(self, output_mode: str) -> None:
         self.output_mode = output_mode
+        self.refresh_render()
+
+    def set_show_charts_hint(self, value: bool) -> None:
+        if value == self.show_charts_hint:
+            return
+        self.show_charts_hint = value
         self.refresh_render()
 
     def set_force_charts(self, value: bool) -> None:
@@ -136,7 +144,9 @@ class RunCard(Static):
         ]
         detail = self._detail_line()
         if detail:
-            lines.append(Text(detail, style="dim"))
+            # The digest carries result names and numbers; keep it bright
+            # like the summary table instead of dimming the whole line.
+            lines.append(Text(detail, style="white"))
         body = Group(*lines)
         return Panel(
             body,
@@ -197,7 +207,7 @@ class RunCard(Static):
         if run.status == DONE and run.charts:
             if self._show_charts():
                 parts.extend(self._charts(width))
-            else:
+            elif self.show_charts_hint:
                 parts.append(
                     Text(
                         "Графики скрыты (режим data). /charts — показать, "

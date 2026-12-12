@@ -97,5 +97,6 @@ def hint_line(unicode: bool = True) -> str:
     glyphs = Glyphs(unicode=unicode)
     return (
         f"↑↓ история {glyphs.dot} Tab дополнить {glyphs.dot} Enter выполнить "
-        f"{glyphs.dot} Esc закрыть {glyphs.dot} Ctrl+R поиск {glyphs.dot} Ctrl+C отмена"
+        f"{glyphs.dot} ← сессии {glyphs.dot} Esc закрыть {glyphs.dot} Ctrl+R поиск "
+        f"{glyphs.dot} Ctrl+C отмена"
     )

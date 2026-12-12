@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from tinvest.clickhouse.wiring import with_analytics_store
 from tinvest.execution import run_experiment
 from tinvest.runs.models import Run as RunRecord
@@ -15,6 +17,7 @@ from tinvest.runs.store_factory import build_run_store
 run_manager = RunService(
     store=build_run_store(),
     runner=with_analytics_store(run_experiment),
+    token_provider=lambda: os.getenv("TINVEST_TOKEN", ""),
 )
 
 __all__ = ["RunManager", "RunRecord", "RunService", "run_manager"]

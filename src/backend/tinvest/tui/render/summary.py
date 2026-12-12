@@ -90,7 +90,7 @@ def _render_mapping(summary: dict[str, Any], *, width: int) -> list[RenderableTy
     if flat:
         parts.append(_table(flat, width=width))
     for key, value in nested:
-        parts.append(Text(_LABELS.get(key, key), style="bold"))
+        parts.append(Text(_LABELS.get(key, key), style="bold white"))
         parts.append(_table(value, width=width))
     if not flat and not nested:
         parts.append(Text("Пустая сводка", style="dim"))
@@ -99,8 +99,10 @@ def _render_mapping(summary: dict[str, Any], *, width: int) -> list[RenderableTy
 
 def _table(values: dict[str, Any], *, width: int) -> Table:
     table = Table(show_header=False, box=None, expand=True, padding=(0, 1))
-    table.add_column("Показатель", style="dim", no_wrap=True)
-    table.add_column("Значение", justify="right")
+    # Result rows are the payload of a run: keep both the metric name and its
+    # value at full contrast instead of dimming the labels.
+    table.add_column("Показатель", style="white", no_wrap=True)
+    table.add_column("Значение", justify="right", style="white")
     for key, value in values.items():
         table.add_row(_LABELS.get(key, key), _format_value(value, width=width))
     return table
@@ -166,3 +168,62 @@ def _clip(text: str, width: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)] + "…"
+
+
+def summary_lines(summary: dict[str, Any] | list[Any] | None) -> list[str]:
+    """Plain ``metric — value`` lines for the clipboard.
+
+    The summary table is a Rich renderable: Textual can display it but cannot
+    copy it. ``/copy`` needs a plain-text representation of the same labels and
+    values, one metric per line.
+    """
+    if isinstance(summary, dict):
+        return _copy_mapping_lines(summary)
+    if isinstance(summary, list):
+        lines: list[str] = []
+        for index, record in enumerate(summary, 1):
+            if not isinstance(record, dict):
+                continue
+            for key, value in record.items():
+                lines.append(
+                    f"{index}. {_LABELS.get(key, key)} — {_copy_value(value)}"
+                )
+        return lines
+    return []
+
+
+def _copy_mapping_lines(values: dict[str, Any], prefix: str = "") -> list[str]:
+    lines: list[str] = []
+    for key, value in values.items():
+        label = _LABELS.get(key, key)
+        if isinstance(value, dict):
+            lines.extend(_copy_mapping_lines(value, prefix=f"{prefix}{label}. "))
+        else:
+            lines.append(f"{prefix}{label} — {_copy_value(value)}")
+    return lines
+
+
+def _copy_value(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if not math.isfinite(number):
+            return "—"
+        if abs(number) >= 1_000_000 or (0 < abs(number) < 0.001):
+            return f"{number:.3e}"
+        text = f"{number:.4f}".rstrip("0").rstrip(".")
+        return text or "0"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_copy_value(item) for item in value) if value else "—"
+    if isinstance(value, dict):
+        return (
+            "; ".join(
+                f"{_LABELS.get(key, key)}: {_copy_value(item)}"
+                for key, item in value.items()
+            )
+            or "—"
+        )
+    return str(value)

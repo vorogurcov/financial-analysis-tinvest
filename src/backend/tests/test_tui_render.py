@@ -7,7 +7,7 @@ from io import StringIO
 import pytest
 from rich.console import Console
 
-from tinvest.tui.render import render_chart, render_summary
+from tinvest.tui.render import render_chart, render_summary, summary_lines
 
 
 def _render(renderable, width: int = 80) -> str:
@@ -187,6 +187,26 @@ def test_summary_dict_and_list() -> None:
     text = _render(records, width=80)
     assert "ARCH" in text
     assert "LB" in text
+
+
+def test_summary_lines_are_plain_metric_value_pairs() -> None:
+    lines = summary_lines(
+        {
+            "n_tickers": 48,
+            "mean_pair_corr": 0.4,
+            "gate_passed": True,
+            "compare": {"alpha": 0.05, "beta": 0.9},
+        }
+    )
+    assert lines == [
+        "Тикеров — 48",
+        "Средняя попарная корреляция — 0.4",
+        "Порог качества пройден — да",
+        "Сравнение с рынком. Alpha — 0.05",
+        "Сравнение с рынком. Beta — 0.9",
+    ]
+    assert summary_lines(None) == []
+    assert summary_lines([]) == []
 
 
 @pytest.mark.parametrize(

@@ -83,6 +83,7 @@ def test_save_and_get_roundtrip(store) -> None:
         created_at=created,
         status="error",
         mode="demo",
+        chat_id="chat-1",
         params={"window": 63, "ratio": float("nan")},
         sample={"lookback_days": 1095},
         summary={"mean": float("nan"), "pairs": 12},
@@ -110,6 +111,7 @@ def test_save_and_get_roundtrip(store) -> None:
     assert loaded.experiment == run.experiment
     assert loaded.status == "error"
     assert loaded.mode == "demo"
+    assert loaded.chat_id == "chat-1"
     assert loaded.params == {"window": 63, "ratio": None}
     assert loaded.sample == {"lookback_days": 1095}
     assert loaded.summary == {"mean": None, "pairs": 12}

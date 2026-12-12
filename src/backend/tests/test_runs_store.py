@@ -8,8 +8,6 @@ import socket
 import threading
 import time
 
-import pytest
-
 from tinvest.runs.metadata import GitInfo
 from tinvest.runs.models import Run, TERMINAL_STATUSES, utc_now
 from tinvest.runs.service import RunService
@@ -158,7 +156,7 @@ def test_service_persists_done_result_and_reloads(tmp_path):
     assert [item.id for item in FileRunStore(tmp_path).list()] == [run.id]
 
 
-def test_service_persists_before_execution_and_blocks_second_run(tmp_path):
+def test_service_persists_before_execution_and_queues_second_run(tmp_path):
     started = threading.Event()
     release = threading.Event()
 
@@ -184,17 +182,22 @@ def test_service_persists_before_execution_and_blocks_second_run(tmp_path):
         # The record exists on disk while the runner is still busy.
         assert FileRunStore(tmp_path).get(first.id) is not None
 
-        with pytest.raises(RuntimeError, match=first.id):
-            service.start(
-                experiment="volume",
-                token="token",
-                params={},
-                sample={"lookback_days": 30},
-            )
+        # A second start is accepted and queued instead of failing with 409.
+        second = service.start(
+            experiment="volume",
+            token="token",
+            params={},
+            sample={"lookback_days": 30},
+        )
+        assert second.status == "queued"
+        assert FileRunStore(tmp_path).get(second.id).status == "queued"  # type: ignore[union-attr]
+        assert service.active() is not None
+        assert service.active().id == first.id  # type: ignore[union-attr]
     finally:
         release.set()
 
     wait_terminal(service, first.id)
+    wait_terminal(service, second.id)
     assert service.active() is None
 
 

@@ -64,6 +64,15 @@ class ChatEntry:
         )
 
 
+#: System notice older builds appended on every chat switch. It is dropped on
+#: load so reopening a session does not replay the noise in the feed or search.
+_LEGACY_SWITCH_NOTICE = "Открыт чат "
+
+
+def _is_legacy_switch_notice(entry: ChatEntry) -> bool:
+    return entry.kind == "info" and (entry.text or "").startswith(_LEGACY_SWITCH_NOTICE)
+
+
 def _optional_str(value: object) -> str | None:
     text = str(value).strip() if value is not None else ""
     return text or None
@@ -100,6 +109,15 @@ class Chat:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Chat":
+        entries = [
+            entry
+            for entry in (
+                ChatEntry.from_dict(item)
+                for item in data.get("entries") or []
+                if isinstance(item, dict)
+            )
+            if not _is_legacy_switch_notice(entry)
+        ]
         return cls(
             id=str(data["id"]),
             name=str(data.get("name") or "chat"),
@@ -109,7 +127,7 @@ class Chat:
             portfolio_id=_optional_str(data.get("portfolio_id")),
             sample=dict(data.get("sample") or {}),
             params=dict(data.get("params") or {}),
-            entries=[ChatEntry.from_dict(item) for item in data.get("entries") or [] if isinstance(item, dict)],
+            entries=entries,
             command_history=[str(item) for item in data.get("command_history") or []],
         )
 
@@ -216,6 +234,15 @@ class ChatController:
         if self.current is None:
             return False
         return self.rename_chat(self.current.id, name)
+
+    def name_of(self, chat_id: str | None) -> str | None:
+        """Chat name for notifications; ``None`` when the chat is gone."""
+        if not chat_id:
+            return None
+        if self.current is not None and self.current.id == chat_id:
+            return self.current.name
+        chat = self.store.load(chat_id)
+        return chat.name if chat is not None else None
 
     def rename_chat(self, chat_id: str, name: str) -> bool:
         cleaned = name.strip()

@@ -205,6 +205,28 @@ def test_chat_entries_roundtrip_and_unknown_kind(tmp_path) -> None:
     assert [item.id for item in store.list()] == ["c"]
 
 
+def test_legacy_switch_notice_is_dropped_on_load(tmp_path) -> None:
+    store = ChatStore(tmp_path / "chats")
+    chat = _chat("c", "main")
+    chat.entries.append(
+        ChatEntry(kind="info", ts="2026-01-01T00:00:00+00:00", text="Открыт чат «main».")
+    )
+    chat.entries.append(
+        ChatEntry(kind="info", ts="2026-01-01T00:00:01+00:00", text="Полезное сообщение")
+    )
+    # A note that merely mentions the phrase is user content and must survive.
+    chat.entries.append(
+        ChatEntry(kind="note", ts="2026-01-01T00:00:02+00:00", text="Открыт чат в заметке")
+    )
+    store.save(chat)
+    loaded = store.load("c")
+    assert loaded is not None
+    assert [entry.text for entry in loaded.entries] == [
+        "Полезное сообщение",
+        "Открыт чат в заметке",
+    ]
+
+
 def test_chat_name_generation_avoids_duplicates(tmp_path) -> None:
     store = ChatStore(tmp_path / "chats")
     controller = ChatController(store)

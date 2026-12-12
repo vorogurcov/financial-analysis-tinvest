@@ -44,6 +44,7 @@ class Transcript(VerticalScroll):
     async def append(self, widget: Widget) -> None:
         stick = self._stick_to_bottom and self.at_bottom
         await self.mount(widget)
+        self.mark_latest_run_card()
         if stick:
             self.scroll_end(animate=False)
 
@@ -51,10 +52,17 @@ class Transcript(VerticalScroll):
         await self.remove_children()
         if widgets:
             await self.mount_all(widgets)
+        self.mark_latest_run_card()
         self.scroll_end(animate=False)
         self._stick_to_bottom = True
         self._last_bottom = True
         self._last_bottom = True
+
+    def follow_bottom(self) -> None:
+        """Force the feed to the bottom; the next appends keep following it."""
+        self._stick_to_bottom = True
+        self._last_bottom = True
+        self.scroll_end(animate=False)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         """Keep the "new entries" indicator in sync with manual scrolling."""
@@ -69,6 +77,13 @@ class Transcript(VerticalScroll):
 
     def cards(self) -> list[RunCard]:
         return list(self.query(RunCard))
+
+    def mark_latest_run_card(self) -> None:
+        """Let only the newest run card explain where the hidden charts are."""
+        cards = self.cards()
+        latest = cards[-1] if cards else None
+        for card in cards:
+            card.set_show_charts_hint(card is latest)
 
     def reflow(self) -> None:
         """Re-render width-dependent cards after a resize or a mode switch."""

@@ -1,8 +1,8 @@
 """Application service for experiment runs.
 
 The service is the shared entry point for the HTTP API today and for the TUI
-and a future MCP adapter tomorrow. It owns single-flight execution, persistence
-and crash recovery; it does not import FastAPI or Textual.
+and a future MCP adapter tomorrow. It owns FIFO queueing, persistence and crash
+recovery; it does not import FastAPI or Textual.
 
 ``runner`` is injected so the HTTP layer can pass ``tinvest.execution`` while
 tests can pass a fake and the TUI can later pass the same in-process runner.
@@ -48,7 +48,11 @@ _OPTIONAL_KWARGS = ("cancel", "on_artifact")
 
 
 class RunService:
-    """Single-flight runs with persistence, history and recovery.
+    """Queued runs with persistence, history and recovery.
+
+    Runs are executed one at a time: ``enqueue`` persists a ``queued`` record
+    and ``advance`` starts the oldest one when the slot is free. ``start`` is
+    the backwards-compatible one-shot (enqueue + advance).
 
     ``runners`` maps a run mode (``live``/``demo``) to its executor. The legacy
     ``runner=`` argument still works and is registered under ``mode``.
@@ -63,6 +67,7 @@ class RunService:
         mode: str = LIVE_MODE,
         root: Path | None = None,
         git_reader: Callable[[Path], GitInfo] = read_git_info,
+        token_provider: Callable[[], str] | None = None,
     ) -> None:
         if runner is not None and runners is not None:
             raise TypeError("Pass either runner= or runners=, not both")
@@ -77,6 +82,11 @@ class RunService:
         self._mode = mode
         self._root = Path(root) if root is not None else project_root()
         self._git_reader = git_reader
+        # A queued run that survived a restart has lost its in-memory token, so
+        # the queue asks this provider instead of persisting a secret to disk.
+        self._token_provider: Callable[[], str] = token_provider or (
+            lambda: os.getenv("TINVEST_TOKEN", "")
+        )
         # A stable owner id across container restarts: a fresh random hostname
         # would look like "another host" and block recovery of our own runs.
         self._host = os.getenv("TINVEST_OWNER_HOST", "").strip() or socket.gethostname()
@@ -84,6 +94,7 @@ class RunService:
         self._active_id: str | None = None
         self._cache: dict[str, Run] = {}
         self._tokens: dict[str, CancelToken] = {}
+        self._pending_tokens: dict[str, str] = {}
         self._cancelling: set[str] = set()
 
     @property
@@ -99,7 +110,35 @@ class RunService:
         params: dict[str, Any],
         sample: dict[str, Any] | None,
         mode: str | None = None,
+        chat_id: str | None = None,
     ) -> Run:
+        """Create a run and let the queue start it when a slot is free."""
+        run = self.enqueue(
+            experiment=experiment,
+            token=token,
+            params=params,
+            sample=sample,
+            mode=mode,
+            chat_id=chat_id,
+        )
+        self.advance()
+        return run
+
+    def enqueue(
+        self,
+        *,
+        experiment: str,
+        token: str,
+        params: dict[str, Any],
+        sample: dict[str, Any] | None,
+        mode: str | None = None,
+        chat_id: str | None = None,
+    ) -> Run:
+        """Persist a ``queued`` run without starting anything.
+
+        The token stays in memory: it must not end up in ``run.json``. A queue
+        that survives a restart falls back to ``token_provider`` on advance.
+        """
         selected = mode or self._mode
         if selected not in self._runners:
             raise ValueError(
@@ -107,9 +146,6 @@ class RunService:
                 f"{', '.join(sorted(self._runners))}"
             )
         with self._lock:
-            active = self._active()
-            if active is not None:
-                raise RuntimeError(f"Another experiment is already running: {active.id}")
             now = utc_now()
             git = self._git_reader(self._root)
             run = Run(
@@ -121,35 +157,81 @@ class RunService:
                 params=dict(params or {}),
                 sample=dict(sample) if sample is not None else None,
                 mode=selected,
+                chat_id=chat_id,
                 git_branch=git.branch,
                 git_commit=git.commit,
                 git_dirty=git.dirty,
                 owner_host=self._host,
                 owner_pid=os.getpid(),
             )
-            # Persist before the thread starts: a crash after this point still
-            # leaves a queued record that recovery can close out.
+            # Persist before any thread starts: a crash after this point still
+            # leaves a queued record that recovery and the next advance resume.
             self._store.save(run)
             self._cache[run.id] = run
-            self._active_id = run.id
-            cancel = CancelToken()
-            self._tokens[run.id] = cancel
-
-        thread = threading.Thread(
-            target=self._execute,
-            kwargs={
-                "run_id": run.id,
-                "experiment": experiment,
-                "token": token,
-                "params": run.params,
-                "sample": run.sample,
-                "cancel": cancel,
-            },
-            daemon=True,
-            name=f"tinvest-run-{run.id[:8]}",
-        )
-        thread.start()
+            self._pending_tokens[run.id] = token
         return run
+
+    def advance(self) -> Run | None:
+        """Start the oldest queued run when nothing is executing."""
+        while True:
+            with self._lock:
+                if self._active_id is not None:
+                    return None
+                queued = self._all_unlocked(status=QUEUED)
+                queued.sort(key=lambda item: (item.created_at, item.id))
+                if not queued:
+                    return None
+                run = queued[0]
+                pending = self._pending_tokens.pop(run.id, None)
+                if pending is not None:
+                    token = pending
+                else:
+                    # The run outlived its process: ask the provider. ``None``
+                    # here means "no token at all", unlike an explicit "".
+                    token = self._provided_token() or None
+                if run.mode == LIVE_MODE and token is None:
+                    # A queued live run that outlived its process has no token;
+                    # report it instead of crashing the worker thread.
+                    self._fail_queued_locked(
+                        run,
+                        "TINVEST_TOKEN не задан: прогон из очереди не может быть запущен. "
+                        "Задайте токен и запустите /run снова.",
+                    )
+                    continue
+                if token is None:
+                    token = ""
+                cancel = CancelToken()
+                self._tokens[run.id] = cancel
+                self._active_id = run.id
+                # Taking a queued run may mean taking it over from a dead
+                # process; the owner must point at the executing process.
+                run.owner_host = self._host
+                run.owner_pid = os.getpid()
+                run.updated_at = utc_now()
+                self._cache[run.id] = run
+                self._persist(run)
+            thread = threading.Thread(
+                target=self._execute,
+                kwargs={
+                    "run_id": run.id,
+                    "experiment": run.experiment,
+                    "token": token,
+                    "params": run.params,
+                    "sample": run.sample,
+                    "cancel": cancel,
+                },
+                daemon=True,
+                name=f"tinvest-run-{run.id[:8]}",
+            )
+            thread.start()
+            return run
+
+    def queued(self) -> list[Run]:
+        """All waiting runs in FIFO order (``created_at``, then id)."""
+        with self._lock:
+            runs = self._all_unlocked(status=QUEUED)
+        runs.sort(key=lambda item: (item.created_at, item.id))
+        return runs
 
     def get(self, run_id: str) -> Run | None:
         with self._lock:
@@ -194,19 +276,31 @@ class RunService:
             return self._active()
 
     def cancel(self, run_id: str) -> bool:
-        """Ask the runner of ``run_id`` to stop at its next checkpoint.
+        """Cancel an active run or drop a queued one before it starts.
 
-        Returns ``False`` when the run is not the active one (already finished,
-        unknown, or owned by another process). The thread is never killed.
+        Returns ``False`` when the run is unknown, already finished, or owned by
+        another process. The active thread is never killed.
         """
         with self._lock:
-            if run_id != self._active_id:
+            if run_id == self._active_id:
+                token = self._tokens.get(run_id)
+                if token is None:
+                    return False
+                token.cancel()
+                self._cancelling.add(run_id)
+                return True
+            run = self._cache.get(run_id) or self._store.get(run_id)
+            if run is None or run.status != QUEUED:
                 return False
-            token = self._tokens.get(run_id)
-            if token is None:
-                return False
-            token.cancel()
-            self._cancelling.add(run_id)
+            now = utc_now()
+            run.status = CANCELED
+            run.message = "Отменено до запуска"
+            run.error = None
+            run.finished_at = now
+            run.updated_at = now
+            self._persist(run)
+            self._cache[run.id] = run
+            self._pending_tokens.pop(run.id, None)
             return True
 
     def is_cancelling(self, run_id: str) -> bool:
@@ -219,6 +313,10 @@ class RunService:
         with self._lock:
             active_id = self._active_id
         for run in self._store.list(limit=None):
+            # A queued run belongs to the queue, not to a dead execution: it is
+            # resumed by a later ``advance()`` after recovery.
+            if run.status == QUEUED:
+                continue
             if run.status not in ACTIVE_STATUSES or run.id == active_id:
                 continue
             if self._owned_by_live_process(run):
@@ -237,9 +335,14 @@ class RunService:
         return recovered
 
     def _all(self, *, experiment: str | None, status: str | None) -> list[Run]:
-        # Disk is the source of truth; memory may be ahead for an active run.
         with self._lock:
-            memory = dict(self._cache)
+            runs = self._all_unlocked(experiment=experiment, status=status)
+        runs.sort(key=lambda item: (item.created_at, item.id), reverse=True)
+        return runs
+
+    def _all_unlocked(self, *, experiment: str | None = None, status: str | None = None) -> list[Run]:
+        """Merge disk and memory; the caller holds ``self._lock``."""
+        memory = dict(self._cache)
         persisted = {run.id: run for run in self._store.list(limit=None)}
         for run in memory.values():
             existing = persisted.get(run.id)
@@ -251,7 +354,6 @@ class RunService:
             if (experiment is None or run.experiment == experiment)
             and (status is None or run.status == status)
         ]
-        runs.sort(key=lambda item: (item.created_at, item.id), reverse=True)
         return runs
 
     def _active(self) -> Run | None:
@@ -300,6 +402,13 @@ class RunService:
                 self._cancelling.discard(run_id)
                 if self._active_id == run_id:
                     self._active_id = None
+            # Start the next queued run outside the lock: ``advance`` takes it
+            # again, and re-entering a non-reentrant lock would deadlock. A
+            # crash here must not kill the finishing worker.
+            try:
+                self.advance()
+            except Exception:
+                logger.exception("Failed to advance the run queue")
 
     def _runner_for(self, run_id: str) -> RunnerFn | None:
         with self._lock:
@@ -400,6 +509,23 @@ class RunService:
             self._store.save(run)
         except Exception:  # noqa: BLE001 — keep the in-memory result usable
             logger.exception("Failed to persist run %s", run.id)
+
+    def _provided_token(self) -> str:
+        try:
+            return str(self._token_provider() or "")
+        except Exception:  # noqa: BLE001 — a broken provider must not stop the queue
+            logger.exception("Token provider failed")
+            return ""
+
+    def _fail_queued_locked(self, run: Run, message: str) -> None:
+        """Terminate a queued run the service cannot execute; caller holds the lock."""
+        now = utc_now()
+        run.status = ERROR
+        run.error = message
+        run.finished_at = now
+        run.updated_at = now
+        self._persist(run)
+        self._cache[run.id] = run
 
     def _owned_by_live_process(self, run: Run) -> bool:
         if run.owner_host not in (None, self._host):

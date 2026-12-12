@@ -30,6 +30,8 @@ class StatusLine(Static):
         experiment: str,
         portfolio: str = "",
         run: Any = None,
+        queued: int = 0,
+        background: str | None = None,
         output_mode: str,
         theme: str,
         cancelling: bool = False,
@@ -46,6 +48,10 @@ class StatusLine(Static):
                 ):
                     label = f"{label} {duration_between(run.started_at, None)}"
                 parts.append(label)
+        if queued:
+            parts.append(f"+{queued} в очереди")
+        if background:
+            parts.append(background)
         parts.extend([output_mode, theme])
         text = " · ".join(part for part in parts if part)
         if new_entries:
