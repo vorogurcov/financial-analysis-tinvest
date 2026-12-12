@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 
 RunnerFn = Callable[..., dict[str, Any]]
 
+#: Callback arguments a runner may simply not support. They are stripped from
+#: the call when the runner's signature neither declares them nor accepts
+#: ``**kwargs``, so third-party runners written before these hooks keep working.
+_OPTIONAL_KWARGS = ("cancel", "on_artifact")
+
 
 class RunService:
     """Single-flight runs with persistence, history and recovery.
@@ -279,6 +284,7 @@ class RunService:
                     sample=sample,
                     cancel=cancel,
                     on_phase=lambda phase: self._set_status(run_id, phase),
+                    on_artifact=lambda artifact: self._append_artifact(run_id, artifact),
                 )
             self._finish(run_id, result)
         except RunCancelled:
@@ -325,6 +331,21 @@ class RunService:
             run.updated_at = utc_now()
             self._persist(run)
 
+    def _append_artifact(self, run_id: str, artifact: dict[str, Any]) -> None:
+        """Persist an artifact as soon as it exists, even if the run later fails.
+
+        A publication happens before analytics, so a cancelled or crashed run
+        already has data in ClickHouse; the history must say so instead of
+        pretending nothing was written.
+        """
+        with self._lock:
+            run = self._cache.get(run_id)
+            if run is None:
+                return
+            run.artifacts = [*(run.artifacts or []), dict(artifact)]
+            run.updated_at = utc_now()
+            self._persist(run)
+
     def _finish(self, run_id: str, result: dict[str, Any]) -> None:
         with self._lock:
             run = self._cache.get(run_id)
@@ -336,6 +357,10 @@ class RunService:
             run.charts = list(result.get("charts") or [])
             run.message = result.get("message")
             run.error = None
+            # A runner that reports artifacts in its result wins; otherwise the
+            # ones streamed through on_artifact (already persisted) survive.
+            reported = list(result.get("artifacts") or [])
+            run.artifacts = reported or list(run.artifacts or [])
             meta = result.get("sample_meta")
             if isinstance(meta, dict):
                 run.sample_meta = meta
@@ -388,20 +413,23 @@ class RunService:
 
 
 def _invoke_runner(runner: RunnerFn, **kwargs: Any) -> dict[str, Any]:
-    """Call a runner, passing ``cancel`` only when its signature accepts it.
+    """Call a runner, passing optional callbacks only when it accepts them.
 
-    Keeps third-party runners written against the pre-cancel signature working
-    while our own runners get the token.
+    Keeps third-party runners written against the pre-cancel/pre-artifact
+    signature working while our own runners get the token and the artifact
+    callback.
     """
     try:
         parameters = inspect.signature(runner).parameters
     except (TypeError, ValueError):  # builtins and odd callables
         return runner(**kwargs)
-    accepts = "cancel" in parameters or any(
+    accepts_kwargs = any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
     )
-    if not accepts:
-        kwargs.pop("cancel", None)
+    if not accepts_kwargs:
+        for name in _OPTIONAL_KWARGS:
+            if name not in parameters:
+                kwargs.pop(name, None)
     return runner(**kwargs)
 
 

@@ -22,7 +22,7 @@ from tinvest.tui.commands.registry import (
     parse_command,
     suggest_command,
 )
-from tinvest.tui.params import parse_field, split_key
+from tinvest.tui.params import params_table_rows, parse_field, split_key
 from tinvest.tui.settings import SettingsStore, TuiSettings
 from tinvest.tui.theme import display_theme, normalize_theme, resolve_theme
 
@@ -69,7 +69,7 @@ def test_complete_commands_and_arguments() -> None:
     keys = complete_line("/params set ", experiments=experiments, experiment_id="volume")
     assert keys is not None
     assert any(item.value == "volume.horizon" for item in keys.items)
-    assert any(item.value == "sample.lookback_days" for item in keys.items)
+    assert any(item.value == "sample.min_bars" for item in keys.items)
 
     statuses = complete_line("/history --status ", experiments=experiments)
     assert statuses is not None
@@ -145,7 +145,7 @@ def test_parse_field_step_bounds_and_options() -> None:
 def test_split_key_forms() -> None:
     assert split_key("window", "correlation") == ("param", "window")
     assert split_key("correlation.window", "correlation") == ("param", "window")
-    assert split_key("sample.lookback_days", "correlation") == ("sample", "lookback_days")
+    assert split_key("sample.min_bars", "correlation") == ("sample", "min_bars")
     assert split_key("volume.horizon", "correlation") is None
     assert split_key("nope", "correlation") is None
 
@@ -267,3 +267,70 @@ def test_run_model_mode_defaults_for_old_json() -> None:
     payload.pop("mode")
     loaded = Run.from_dict(payload)
     assert loaded.mode == "live"
+
+
+def test_complete_portfolio_commands() -> None:
+    from types import SimpleNamespace
+
+    portfolios = [
+        SimpleNamespace(id="default", name="default", tickers=("SBER", "GAZP"), is_default=True),
+        SimpleNamespace(id="x", name="мой", tickers=("LKOH",), is_default=False),
+    ]
+    tickers = ["SBER", "GAZP", "LKOH"]
+    experiments = [{"id": "volume", "title": "Объём", "description": ""}]
+
+    subcommands = complete_line(
+        "/portfolio ", experiments=experiments, portfolios=portfolios, portfolio_tickers=tickers
+    )
+    assert subcommands is not None
+    assert {item.value for item in subcommands.items} == {
+        "show",
+        "use",
+        "new",
+        "edit",
+        "rename",
+        "add",
+        "remove",
+    }
+
+    names = complete_line(
+        "/portfolio use ", experiments=experiments, portfolios=portfolios, portfolio_tickers=tickers
+    )
+    assert names is not None
+    assert {item.value for item in names.items} == {"default", "мой"}
+    assert any(item.description == "2 тикеров · защищён" for item in names.items)
+
+    edit_names = complete_line(
+        "/portfolio edit d", experiments=experiments, portfolios=portfolios, portfolio_tickers=tickers
+    )
+    assert edit_names is not None
+    assert [item.value for item in edit_names.items] == ["default"]
+
+    for line in ("/portfolio add ", "/portfolio remove ", "/portfolio new мой "):
+        result = complete_line(
+            line, experiments=experiments, portfolios=portfolios, portfolio_tickers=tickers
+        )
+        assert result is not None
+        assert {item.value for item in result.items} == set(tickers)
+
+    # A new portfolio's name is free text, so the first argument is not completed.
+    new_name = complete_line(
+        "/portfolio new ", experiments=experiments, portfolios=portfolios, portfolio_tickers=tickers
+    )
+    assert new_name is not None and new_name.items == []
+
+    empty = complete_line("/portfolios ", experiments=experiments)
+    assert empty is not None and empty.items == []
+
+
+def test_params_table_puts_the_portfolio_first() -> None:
+    rows = params_table_rows(
+        "volume",
+        {"min_bars": 252, "return_jump": 0.5, "refresh": False},
+        {},
+        portfolio="мой (2 тикеров)",
+    )
+    assert rows[0] == ["portfolio", "мой (2 тикеров)"]
+    keys = [row[0] for row in rows]
+    assert "max_names" not in keys
+    assert "sample.min_bars" in keys

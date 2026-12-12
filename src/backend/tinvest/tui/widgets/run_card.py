@@ -149,6 +149,10 @@ class RunCard(Static):
     def _detail_line(self) -> str:
         run = self.run
         parts: list[str] = []
+        sample = run.sample or {}
+        portfolio = sample.get("portfolio") if isinstance(sample, dict) else None
+        if isinstance(portfolio, dict) and portfolio.get("name"):
+            parts.append(f"Портфель: {portfolio['name']}")
         meta = run.sample_meta or {}
         if meta.get("n_tickers"):
             parts.append(f"Тикеров: {meta['n_tickers']}")

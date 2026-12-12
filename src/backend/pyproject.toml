@@ -5,6 +5,7 @@ description = "Financial analytics of the Russian market on the T-Invest API"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "clickhouse-connect>=0.8",
     "fastapi",
     "matplotlib",
     "pandas",
@@ -44,6 +45,7 @@ t-tech-investments = { index = "tbank" }
 [tool.pytest.ini_options]
 markers = [
     "postgres: integration tests requiring a PostgreSQL database",
+    "clickhouse: integration tests requiring a ClickHouse server",
 ]
 
 [dependency-groups]

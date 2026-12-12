@@ -192,6 +192,11 @@ def test_demo_run_renders_card_summary_and_output_modes(tmp_path) -> None:
             assert card.run.mode == "demo"
             assert card.run.experiment == "volume"
             assert card.run.summary["n_tickers"] == 3
+            # Every run carries the materialized portfolio snapshot.
+            from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
+
+            assert card.run.sample["portfolio"]["id"] == "default"
+            assert card.run.sample["portfolio"]["tickers"] == list(DEFAULT_PORTFOLIO_TICKERS)
             assert card.run.charts
             # Data mode is the default: the card carries charts but hides them.
             assert card._show_charts() is False
@@ -680,5 +685,33 @@ def test_ctrl_c_ladder_warns_then_exits(tmp_path) -> None:
             await pilot.press("ctrl+c")
             await pilot.pause(0.2)
             assert app._exit
+
+    asyncio.run(scenario())
+
+
+def test_doctor_reports_an_unavailable_catalog(tmp_path) -> None:
+    """Without ClickHouse the catalog is "unavailable", not "no instruments"."""
+
+    async def scenario() -> None:
+        state = tmp_path / "state"
+        service = RunService(
+            FileRunStore(state / "runs"),
+            runners={"live": fast_runner, "demo": fast_runner},
+            root=tmp_path,
+            git_reader=lambda root: GitInfo("main", "abc", False),
+        )
+        # No injected ticker_options: the picker must ask ClickHouse, which the
+        # autouse fixture leaves unconfigured.
+        app = TinvestTui(service=service, token="token", demo=False, state_dir=state)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            await enter(pilot, app, "/doctor")
+            entry = app.chats.current.entries[-1]
+            assert entry.kind == "table"
+            rows = entry.data["rows"]
+            catalog_rows = [row for row in rows if row[0] == "каталог бумаг"]
+            assert catalog_rows
+            assert "недоступен" in catalog_rows[0][1]
+            assert app._tickers() == ()
 
     asyncio.run(scenario())

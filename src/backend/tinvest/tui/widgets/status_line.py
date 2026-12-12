@@ -1,4 +1,4 @@
-"""Modal bottom line: chat, experiment, active run, output mode, theme."""
+"""Modal bottom line: chat, experiment, portfolio, active run, output mode, theme."""
 
 from __future__ import annotations
 
@@ -28,13 +28,14 @@ class StatusLine(Static):
         *,
         chat: str,
         experiment: str,
+        portfolio: str = "",
         run: Any = None,
         output_mode: str,
         theme: str,
         cancelling: bool = False,
         new_entries: bool = False,
     ) -> None:
-        parts = [chat, experiment]
+        parts = [chat, experiment, portfolio]
         if run is not None:
             if cancelling:
                 parts.append("останавливаю…")

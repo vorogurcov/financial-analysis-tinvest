@@ -54,6 +54,22 @@ COMMANDS: tuple[Command, ...] = (
         category="chat",
         handler="cmd_rename",
     ),
+    # portfolios
+    Command(
+        "portfolios",
+        "Портфели: переключение, создание, имя, состав, удаление",
+        "/portfolios",
+        category="portfolio",
+        handler="cmd_portfolios",
+    ),
+    Command(
+        "portfolio",
+        "Активный портфель: показ, переключение, правка состава",
+        "/portfolio [show|use|new|edit|rename|add|remove] …",
+        subcommands=("show", "use", "new", "edit", "rename", "add", "remove"),
+        category="portfolio",
+        handler="cmd_portfolio",
+    ),
     # experiment selection
     Command(
         "experiment",
@@ -318,11 +334,12 @@ def parse_command(line: str) -> ParsedCommand:
 
 def help_groups() -> list[tuple[str, list[Command]]]:
     """Commands grouped for help and the palette."""
-    order = ("experiment", "runs", "chat", "view", "system")
+    order = ("experiment", "runs", "chat", "portfolio", "view", "system")
     labels = {
         "experiment": "Эксперименты",
         "runs": "Прогоны",
         "chat": "Чаты",
+        "portfolio": "Портфели",
         "view": "Вид",
         "system": "Система",
     }

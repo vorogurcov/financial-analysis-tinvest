@@ -7,6 +7,7 @@ There is no Workbench, tab bar or separate run viewer.
 
 from __future__ import annotations
 
+from functools import partial
 import importlib.metadata
 import logging
 import os
@@ -23,6 +24,9 @@ from textual.widgets import Header, Static
 
 from tinvest.catalog import list_experiments
 from tinvest.common.paths import project_root
+from tinvest.portfolios.controller import PortfolioController
+from tinvest.portfolios.models import DEFAULT_PORTFOLIO_ID, Portfolio
+from tinvest.portfolios.store import PortfolioStore
 from tinvest.runs.models import ERROR, Run
 from tinvest.runs.service import RunService
 from tinvest.tui.chats import Chat, ChatController, ChatEntry, ChatStore
@@ -34,6 +38,7 @@ from tinvest.tui.commands.completion import (
 from tinvest.tui.commands.registry import (
     CommandSyntaxError,
     ParsedCommand,
+    find_command,
     parse_command,
     suggest_command,
 )
@@ -75,8 +80,10 @@ from tinvest.tui.widgets.confirm import ConfirmScreen
 from tinvest.tui.widgets.experiment_picker import ExperimentPicker
 from tinvest.tui.widgets.help_modal import HelpScreen
 from tinvest.tui.widgets.history_modal import HistoryScreen
-from tinvest.tui.widgets.log_modal import LogScreen
+from tinvest.tui.widgets.log_modal import LogLine, LogScreen
 from tinvest.tui.widgets.param_form import ParamFormScreen
+from tinvest.tui.widgets.portfolio_form import PortfolioFormScreen
+from tinvest.tui.widgets.portfolio_picker import PortfolioAction, PortfolioPicker
 from tinvest.tui.widgets.run_card import EXPLICIT_CHART_HEIGHT, INLINE_CHART_HEIGHT, RunCard
 from tinvest.tui.widgets.search_modal import SearchScreen
 from tinvest.tui.widgets.settings_modal import SettingsResult, SettingsScreen
@@ -97,6 +104,17 @@ logger = logging.getLogger(__name__)
 DEFAULT_EXPERIMENT = "distribution"
 
 
+def _load_ticker_options() -> list[dict[str, str]]:
+    """Included tickers from ClickHouse, the only catalog source.
+
+    Imported lazily so a demo TUI starts without the ClickHouse layer, and so a
+    missing driver cannot break the app at import time.
+    """
+    from tinvest.clickhouse.catalog import included_tickers
+
+    return included_tickers()
+
+
 class _LogHandler(logging.Handler):
     """Mirror ``tinvest`` log records into the in-app log buffer."""
 
@@ -108,9 +126,9 @@ class _LogHandler(logging.Handler):
         try:
             message = self.format(record)
             if threading.current_thread() is threading.main_thread():
-                self.app.write_log(message)
+                self.app.write_log(message, level=record.levelno)
             else:
-                self.app.call_from_thread(self.app.write_log, message)
+                self.app.call_from_thread(self.app.write_log, message, level=record.levelno)
         except Exception:  # noqa: BLE001 — logging must never break the app
             pass
 
@@ -191,8 +209,19 @@ class TinvestTui(App[None]):
         self.settings = self.settings_store.load()
         self.chat_store = ChatStore(self.state_dir / "chats")
         self.chats = ChatController(self.chat_store)
+        self.portfolio_store = PortfolioStore(self.state_dir / "portfolios")
+        self.portfolios = PortfolioController(self.portfolio_store)
+        # Explicit, not in the controller constructor (P1-3): building the app
+        # must not write to disk, but opening it must guarantee the default.
+        try:
+            self.portfolios.ensure_default()
+        except OSError:
+            logger.warning("Could not ensure the default portfolio", exc_info=True)
         self.initial_chat_id = chat_id
         self._ticker_options = ticker_options
+        # Why the catalog could not be loaded, so ``/doctor`` can say
+        # "недоступен" instead of pretending there are no instruments.
+        self._ticker_catalog_error: str | None = None
         self.run_controller = RunController(
             service,
             on_update=self._on_run_update,
@@ -200,7 +229,7 @@ class TinvestTui(App[None]):
         )
         self._poll_timer = None
         self._log_handler: _LogHandler | None = None
-        self._log_lines: deque[str] = deque(maxlen=2000)
+        self._log_lines: deque[LogLine] = deque(maxlen=2000)
         self._completion: CompletionResult | None = None
         self._search_hits: list[SearchHit] = []
         self._forced_charts: set[str] = set()
@@ -272,6 +301,9 @@ class TinvestTui(App[None]):
         sample_defaults, param_defaults = defaults(chat.experiment_id)
         chat.sample = {**sample_defaults, **{key: value for key, value in chat.sample.items() if key in sample_defaults}}
         chat.params = {**param_defaults, **{key: value for key, value in chat.params.items() if key in param_defaults}}
+        # A deleted portfolio (or a chat from before portfolios existed) falls
+        # back to default, and the self-healed id is persisted.
+        chat.portfolio_id = self._active_portfolio().id
         self.chats.touch()
 
     async def _after_chat_open(self, chat: Chat, *, initial: bool = False) -> None:
@@ -394,6 +426,10 @@ class TinvestTui(App[None]):
             return line
         if query == suggestion.value.strip():
             return line
+        # A bare, exact command word is not a prefix to expand: Enter on
+        # ``/portfolio`` must run ``/portfolio``, not jump to ``/portfolios``.
+        if self._completion.start == 0 and find_command(line) is not None:
+            return line
         # Only expand a genuine prefix. Free-form arguments (/set horizon 10)
         # must not be silently replaced by an unrelated completion row.
         if not suggestion.value.lower().startswith(query.lower()):
@@ -461,6 +497,8 @@ class TinvestTui(App[None]):
             experiment_id=(self.chats.current.experiment_id if self.chats.current else DEFAULT_EXPERIMENT),
             runs=runs,
             charts=charts,
+            portfolios=self.portfolios.list(),
+            portfolio_tickers=self._portfolio_ticker_suggestions(),
         )
         if result is None or not result.items:
             self._hide_palette()
@@ -799,6 +837,7 @@ class TinvestTui(App[None]):
         status.set_state(
             chat=chat.name,
             experiment=chat.experiment_id,
+            portfolio=f"портфель: {self._active_portfolio().name}",
             run=run,
             output_mode=self.settings.output_mode,
             theme=display_theme(self.theme),
@@ -813,9 +852,9 @@ class TinvestTui(App[None]):
         except Exception:  # noqa: BLE001 — called from early lifecycle hooks
             return None
 
-    def write_log(self, message: str) -> None:
+    def write_log(self, message: str, *, level: int = logging.INFO) -> None:
         stamp = time.strftime("%H:%M:%S")
-        self._log_lines.append(f"{stamp}  {message}")
+        self._log_lines.append(LogLine(level=level, text=f"{stamp}  {message}"))
 
     def _refocus(self, _result: Any = None) -> None:
         """Return focus to the composer after a modal closes."""
@@ -880,12 +919,19 @@ class TinvestTui(App[None]):
         ):
             await self._message("warn", "Сравнение с рынком включено, но тикер не задан: /params.")
             return
+        # The single place where the portfolio is folded into the sample: /run,
+        # /demo and every future run path go through here, and the run stores
+        # the snapshot so later edits never rewrite history.
+        sample = {
+            **chat.sample,
+            "portfolio": self.portfolios.materialize(self._active_portfolio()),
+        }
         try:
             run = self.run_controller.start(
                 experiment=experiment_id,
                 token=self.token or "",
                 params=params,
-                sample=dict(chat.sample),
+                sample=sample,
                 mode=effective,
             )
         except (RuntimeError, ValueError) as exc:
@@ -978,6 +1024,293 @@ class TinvestTui(App[None]):
             await self._message("error", "Не удалось переименовать чат.")
 
     # ------------------------------------------------------------------
+    # portfolios
+
+    def _active_portfolio(self) -> Portfolio:
+        chat = self.chats.current
+        return self.portfolios.active(chat.portfolio_id if chat is not None else None)
+
+    def _portfolio_ticker_suggestions(self) -> list[str]:
+        """Active tickers first, then whatever the last catalog knows about."""
+        tickers: list[str] = []
+        seen: set[str] = set()
+        for ticker in self._active_portfolio().tickers:
+            if ticker not in seen:
+                seen.add(ticker)
+                tickers.append(ticker)
+        for ticker, _name in self._tickers():
+            if ticker not in seen:
+                seen.add(ticker)
+                tickers.append(ticker)
+        return tickers
+
+    async def _switch_portfolio(self, portfolio: Portfolio, *, created: bool = False) -> None:
+        chat = self.chats.current
+        if chat is None:
+            return
+        chat.portfolio_id = portfolio.id
+        self.chats.touch()
+        self._update_status()
+        prefix = "Создан портфель" if created else "Портфель переключён на"
+        await self._message(
+            "info",
+            f"{prefix} «{portfolio.name}» ({len(portfolio.tickers)} тикеров). "
+            "Следующие прогоны — по нему.",
+        )
+
+    def _open_portfolio_form(
+        self,
+        *,
+        create: bool,
+        name: str,
+        tickers: tuple[str, ...],
+        portfolio_id: str | None = None,
+    ) -> None:
+        title = "Новый портфель" if create else f"Портфель «{name}»"
+        self.push_screen(
+            PortfolioFormScreen(
+                title=title,
+                name=name,
+                tickers=tickers,
+                create=create,
+            ),
+            partial(
+                self._on_portfolio_form_result,
+                create=create,
+                portfolio_id=portfolio_id,
+            ),
+        )
+
+    async def _on_portfolio_form_result(
+        self,
+        result: tuple[str, tuple[str, ...]] | None,
+        *,
+        create: bool,
+        portfolio_id: str | None,
+    ) -> None:
+        if result is None:
+            self._refocus()
+            return
+        name, tickers = result
+        try:
+            if create:
+                created = self.portfolios.create(name or None, tickers)
+                await self._switch_portfolio(created, created=True)
+            elif portfolio_id is None or not self.portfolios.update(
+                portfolio_id, name=name, tickers=tickers
+            ):
+                await self._message("error", "Не удалось сохранить портфель.")
+            else:
+                updated = self.portfolios.get(portfolio_id)
+                if updated is not None:
+                    await self._message(
+                        "info",
+                        f"Портфель «{updated.name}» обновлён ({len(updated.tickers)} тикеров).",
+                    )
+                self._update_status()
+        except ValueError as exc:
+            await self._message("error", str(exc))
+        except OSError as exc:
+            await self._message("error", f"Не удалось сохранить портфель: {exc}")
+        self._refocus()
+
+    def _on_portfolio_action(self, action: PortfolioAction | None) -> None:
+        if action is None:
+            self._refocus()
+            return
+        self.run_worker(self._apply_portfolio_action(action), group="portfolio", exclusive=False)
+
+    async def _apply_portfolio_action(self, action: PortfolioAction) -> None:
+        if action.kind == "switch" and action.portfolio_id:
+            portfolio = self.portfolios.get(action.portfolio_id)
+            if portfolio is None:
+                await self._message("error", "Портфель не найден.")
+            else:
+                await self._switch_portfolio(portfolio)
+        elif action.kind == "new":
+            self._open_portfolio_form(create=True, name=action.name or "", tickers=())
+        elif action.kind == "rename" and action.portfolio_id and action.name:
+            await self._rename_portfolio(action.portfolio_id, action.name)
+        elif action.kind == "edit" and action.portfolio_id:
+            portfolio = self.portfolios.get(action.portfolio_id)
+            if portfolio is None:
+                await self._message("error", "Портфель не найден.")
+            else:
+                self._open_portfolio_form(
+                    create=False,
+                    name=portfolio.name,
+                    tickers=portfolio.tickers,
+                    portfolio_id=portfolio.id,
+                )
+        elif action.kind == "delete" and action.portfolio_id:
+            if self.portfolios.delete(action.portfolio_id, active_id=self._active_portfolio().id):
+                await self._message("info", "Портфель удалён.")
+                self._update_status()
+            else:
+                await self._message(
+                    "warn", "Нельзя удалить портфель default или активный портфель."
+                )
+        if not self._modal_open():
+            self._refocus()
+
+    async def _rename_portfolio(self, portfolio_id: str, name: str) -> bool:
+        try:
+            renamed = self.portfolios.rename(portfolio_id, name)
+        except ValueError as exc:
+            await self._message("error", str(exc))
+            return False
+        if not renamed:
+            await self._message("error", "Не удалось переименовать портфель.")
+            return False
+        self._update_status()
+        await self._message("info", f"Портфель переименован в «{name.strip()}».")
+        return True
+
+    # ------------------------------------------------------------------
+    # commands: portfolios
+
+    async def cmd_portfolios(self, parsed: ParsedCommand) -> None:
+        del parsed
+        self.push_screen(
+            PortfolioPicker(self.portfolios.list(), current_id=self._active_portfolio().id),
+            self._on_portfolio_action,
+        )
+
+    async def cmd_portfolio(self, parsed: ParsedCommand) -> None:
+        subcommands = find_command("/portfolio")
+        known = subcommands.subcommands if subcommands is not None else ()
+        subcommand = parsed.args[0].lower() if parsed.args else "show"
+        if subcommand not in known:
+            # ``/portfolio <name>`` is the quick switch; subcommands win on a
+            # collision because create/rename refuse reserved names anyway.
+            text = " ".join(parsed.args)
+            portfolio = self.portfolios.find(text)
+            if portfolio is None:
+                await self._message(
+                    "error", f"Портфель не найден: {text}. /portfolios — список."
+                )
+                return
+            await self._switch_portfolio(portfolio)
+            return
+        handler = getattr(self, f"_portfolio_cmd_{subcommand}")
+        await handler(parsed.args[1:])
+
+    async def _portfolio_cmd_show(self, args: list[str]) -> None:
+        del args
+        active = self._active_portfolio()
+        rows = [
+            ["имя", active.name],
+            ["id", active.id],
+            ["тикеров", str(len(active.tickers))],
+            [
+                "защита",
+                "default: нельзя удалить, переименовать или изменить состав"
+                if active.is_default
+                else "обычный портфель",
+            ],
+            ["обновлён", active.updated_at.astimezone().strftime("%d.%m %H:%M")],
+            ["состав", ", ".join(active.tickers)],
+        ]
+        await self._add_entry(
+            table_entry(f"Портфель «{active.name}»", rows, headers=("Поле", "Значение"))
+        )
+
+    async def _portfolio_cmd_use(self, args: list[str]) -> None:
+        if not args:
+            await self._message("error", "Использование: /portfolio use <name>")
+            return
+        text = " ".join(args)
+        portfolio = self.portfolios.find(text)
+        if portfolio is None:
+            await self._message("error", f"Портфель не найден: {text}. /portfolios — список.")
+            return
+        await self._switch_portfolio(portfolio)
+
+    async def _portfolio_cmd_new(self, args: list[str]) -> None:
+        name = args[0] if args else ""
+        tickers = tuple(args[1:]) if len(args) > 1 else ()
+        if not tickers:
+            # No composition given: ask for it, prefilled with the chosen name.
+            self._open_portfolio_form(create=True, name=name, tickers=())
+            return
+        try:
+            portfolio = self.portfolios.create(name or None, tickers)
+        except ValueError as exc:
+            await self._message("error", str(exc))
+            return
+        except OSError as exc:
+            await self._message("error", f"Не удалось сохранить портфель: {exc}")
+            return
+        await self._switch_portfolio(portfolio, created=True)
+
+    async def _portfolio_cmd_edit(self, args: list[str]) -> None:
+        target = self.portfolios.find(" ".join(args)) if args else self._active_portfolio()
+        if target is None:
+            await self._message("error", f"Портфель не найден: {' '.join(args)}.")
+            return
+        if target.is_default:
+            await self._message(
+                "warn",
+                "Портфель default защищён: его нельзя переименовать или изменить состав. "
+                "Создайте новый: /portfolio new <имя>.",
+            )
+            return
+        self._open_portfolio_form(
+            create=False,
+            name=target.name,
+            tickers=target.tickers,
+            portfolio_id=target.id,
+        )
+
+    async def _portfolio_cmd_rename(self, args: list[str]) -> None:
+        if not args:
+            await self._message("error", "Использование: /portfolio rename <новое имя>")
+            return
+        active = self._active_portfolio()
+        if active.is_default:
+            await self._message(
+                "warn", "Портфель default защищён: его нельзя переименовать."
+            )
+            return
+        await self._rename_portfolio(active.id, " ".join(args))
+
+    async def _portfolio_cmd_add(self, args: list[str]) -> None:
+        await self._mutate_portfolio_tickers("add", args)
+
+    async def _portfolio_cmd_remove(self, args: list[str]) -> None:
+        await self._mutate_portfolio_tickers("remove", args)
+
+    async def _mutate_portfolio_tickers(self, action: str, args: list[str]) -> None:
+        if not args:
+            await self._message("error", f"Использование: /portfolio {action} <TICKER…>")
+            return
+        active = self._active_portfolio()
+        if active.is_default:
+            await self._message(
+                "warn",
+                "Портфель default защищён: его состав менять нельзя. "
+                "Создайте новый: /portfolio new <имя>.",
+            )
+            return
+        try:
+            changed = (
+                self.portfolios.add(active.id, args)
+                if action == "add"
+                else self.portfolios.remove(active.id, args)
+            )
+        except ValueError as exc:
+            await self._message("error", str(exc))
+            return
+        updated = self.portfolios.get(active.id)
+        if not changed or updated is None:
+            await self._message("info", "Состав портфеля не изменился.")
+            return
+        self._update_status()
+        await self._message(
+            "info", f"Портфель «{updated.name}»: {len(updated.tickers)} тикеров."
+        )
+
+    # ------------------------------------------------------------------
     # commands: experiments and parameters
 
     async def cmd_experiment(self, parsed: ParsedCommand) -> None:
@@ -1004,10 +1337,16 @@ class TinvestTui(App[None]):
             return
         subcommand = parsed.args[0].lower() if parsed.args else ""
         if subcommand == "show":
+            active = self._active_portfolio()
             await self._add_entry(
                 table_entry(
                     "Параметры",
-                    params_table_rows(chat.experiment_id, chat.sample, chat.params),
+                    params_table_rows(
+                        chat.experiment_id,
+                        chat.sample,
+                        chat.params,
+                        portfolio=f"{active.name} ({len(active.tickers)} тикеров)",
+                    ),
                     headers=("Параметр", "Значение"),
                 )
             )
@@ -1260,8 +1599,32 @@ class TinvestTui(App[None]):
             return
         sample_defaults, param_defaults = defaults(run.experiment)
         chat.experiment_id = run.experiment
-        chat.sample = {**sample_defaults, **(run.sample or {})}
+        # The portfolio snapshot lives in Run.sample, not in the chat context:
+        # only the chat's portfolio_id points at it, and the sample key is
+        # dropped here so a cloned chat cannot carry a stale snapshot.
+        chat.sample = {
+            **sample_defaults,
+            **{
+                key: value
+                for key, value in (run.sample or {}).items()
+                if key in sample_defaults
+            },
+        }
         chat.params = {**param_defaults, **run.params}
+        raw_portfolio = (run.sample or {}).get("portfolio")
+        snapshot = raw_portfolio if isinstance(raw_portfolio, dict) else {}
+        requested_id = str(snapshot.get("id") or "").strip()
+        restored = self.portfolios.get(requested_id) if requested_id else None
+        if restored is not None:
+            chat.portfolio_id = restored.id
+        else:
+            chat.portfolio_id = DEFAULT_PORTFOLIO_ID
+            if requested_id:
+                await self._message(
+                    "warn",
+                    f"Портфель «{snapshot.get('name') or requested_id}» не найден: "
+                    "выбран default.",
+                )
         self.chats.touch()
         await self._add_entry(experiment_entry(run.experiment, chat.params))
         await self._message(
@@ -1402,9 +1765,12 @@ class TinvestTui(App[None]):
         if chat is None:
             return
         active = self.run_controller.active()
+        portfolio = self._active_portfolio()
         rows = [
             ["чат", f"{chat.name} ({chat.id[:8]})"],
             ["эксперимент", chat.experiment_id],
+            ["портфель", f"{portfolio.name} ({len(portfolio.tickers)} тикеров)"],
+            ["портфелей", str(len(self.portfolios.list()))],
             ["выборка", ", ".join(f"{key}={value}" for key, value in chat.sample.items())],
             ["параметры", ", ".join(f"{key}={value}" for key, value in chat.params.items())],
             ["прогон", f"#{active.id[:8]} · {status_label(active.status)}" if active else "нет"],
@@ -1430,14 +1796,40 @@ class TinvestTui(App[None]):
             checks.append(["история прогонов", f"ошибка чтения: {exc}"])
         checks.append(["чатов", str(len(self.chat_store.list()))])
         try:
+            store = self.portfolios.store
+            intact = store.default_is_intact()
+            canon = self.portfolios.ensure_default()
+            checks.append(["портфелей", str(len(self.portfolios.list()))])
+            checks.append(
+                [
+                    "портфель default",
+                    f"на месте ({len(canon.tickers)} тикеров)"
+                    if intact
+                    else "восстановлен из канона",
+                ]
+            )
+            checks.append(
+                [
+                    "каталог портфелей",
+                    f"{store.root} ({'есть' if store.root.is_dir() else 'нет'})",
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 — doctor reports, never fails
+            checks.append(["портфели", f"ошибка: {exc}"])
+        try:
             checks.append(["Textual", importlib.metadata.version("textual")])
         except importlib.metadata.PackageNotFoundError:
             checks.append(["Textual", "не установлен"])
         try:
-            from tinvest.research.universe import universe_path
-
-            check_path = universe_path(project_root())
-            checks.append(["каталог бумаг", f"{check_path} ({'есть' if check_path.is_file() else 'нет'})"])
+            options = self._tickers()
+            if self._ticker_catalog_error is not None:
+                checks.append(
+                    ["каталог бумаг", f"недоступен: {self._ticker_catalog_error}"]
+                )
+            else:
+                checks.append(
+                    ["каталог бумаг", f"ClickHouse: {len(options)} включённых тикеров"]
+                )
         except Exception as exc:  # noqa: BLE001 — doctor reports, never fails
             checks.append(["каталог бумаг", f"ошибка: {exc}"])
         checks.append(["легенда графиков", "ASCII" if is_ascii() else "Unicode"])
@@ -1458,12 +1850,14 @@ class TinvestTui(App[None]):
     def _tickers(self) -> tuple[tuple[str, str], ...]:
         if self._ticker_options is None:
             try:
-                from tinvest.research.universe import included_tickers
-
-                self._ticker_options = included_tickers(project_root())
+                self._ticker_options = _load_ticker_options()
+                self._ticker_catalog_error = None
             except Exception as exc:  # noqa: BLE001 — the picker is optional
-                logger.info("Ticker catalog unavailable: %s", exc)
-                self._ticker_options = []
+                # Do not cache an empty list: the catalog may come back, and an
+                # empty picker would lie about a broken store.
+                self._ticker_catalog_error = str(exc) or exc.__class__.__name__
+                logger.warning("Ticker catalog unavailable: %s", exc)
+                return ()
         return tuple(
             (str(item.get("ticker")), str(item.get("name") or "")) for item in self._ticker_options
         )

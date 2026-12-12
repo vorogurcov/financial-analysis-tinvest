@@ -1,4 +1,4 @@
-"""Experiment catalog and form field schemas for the web UI."""
+"""Experiment catalog and form field schemas for the TUI and API."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ FieldType = Literal["number", "integer", "boolean", "string"]
 
 @dataclass(frozen=True)
 class FieldSpec:
-    """One editable parameter, shared by the web form, the TUI form and hints.
+    """One editable parameter, shared by the TUI form, the API and hints.
 
     ``visible_if`` maps another field name to the value that must be present for
     this field to be shown (``{"compare": True}``). ``options`` is a closed set
@@ -33,9 +33,9 @@ class FieldSpec:
 
 
 SAMPLE_FIELDS: tuple[FieldSpec, ...] = (
-    FieldSpec("lookback_days", "Глубина истории, дни", "integer", 1095, min=30, max=5000),
+    # The collection window is a constant of the collector (MARKET_HISTORY_DAYS),
+    # so it is not a form field: a knob that changes nothing would lie.
     FieldSpec("min_bars", "Минимум баров", "integer", 252, min=2, max=5000),
-    FieldSpec("max_names", "Максимум тикеров", "integer", 80, min=1, max=500),
     FieldSpec("return_jump", "Порог скачка доходности", "number", 0.5, min=0.01, max=5.0, step=0.01),
     FieldSpec("refresh", "Обновить свечи с API", "boolean", False),
 )
@@ -71,7 +71,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "fields": [
             asdict(FieldSpec("min_overlap", "Минимум перекрытия", "integer", 60, min=2, max=1000)),
             asdict(FieldSpec("window", "Скользящее окно", "integer", 63, min=2, max=500)),
-            asdict(FieldSpec("min_names_in_window", "Минимум имён в окне", "integer", 20, min=2, max=500)),
+            asdict(FieldSpec("min_names_in_window", "Рекомендуемый минимум имён в окне", "integer", 20, min=2, max=500)),
             asdict(
                 FieldSpec("min_returns_in_window", "Минимум доходностей в окне", "integer", 50, min=2, max=500)
             ),
@@ -128,7 +128,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
             asdict(FieldSpec("rv_window", "Окно RV", "integer", 21, min=2, max=120)),
             asdict(FieldSpec("hac_lags", "Лаги HAC", "integer", 21, min=1, max=120)),
             asdict(FieldSpec("min_returns", "Минимум доходностей", "integer", 200, min=1, max=5000)),
-            asdict(FieldSpec("min_tickers", "Минимум тикеров", "integer", 15, min=1, max=500)),
+            asdict(FieldSpec("min_tickers", "Рекомендуемый минимум тикеров", "integer", 15, min=1, max=500)),
             asdict(FieldSpec("alpha", "Уровень значимости", "number", 0.05, min=0.001, max=0.2, step=0.001)),
         ],
     },
@@ -145,7 +145,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
             asdict(
                 FieldSpec("train_fraction", "Доля обучения", "number", 0.8, min=0.5, max=0.95, step=0.01)
             ),
-            asdict(FieldSpec("min_tickers", "Минимум тикеров", "integer", 40, min=1, max=500)),
+            asdict(FieldSpec("min_tickers", "Рекомендуемый минимум тикеров", "integer", 40, min=1, max=500)),
             asdict(FieldSpec("min_market_days", "Минимум рыночных дней", "integer", 400, min=1, max=5000)),
             asdict(
                 FieldSpec(

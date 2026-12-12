@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from tinvest.common.cancel import CancelToken
+from tinvest.portfolios.models import portfolio_from_sample
 
 logger = logging.getLogger(__name__)
 
@@ -36,15 +37,25 @@ def demo_run_experiment(
         on_phase("running")
     logger.info("Demo: running %s", experiment)
     _sleep(0.15, cancel)
+    # The portfolio comes from the same resolver the live runner uses, so a
+    # demo run shows the composition the next live run would use.
+    portfolio = portfolio_from_sample(sample or {})
+    n_tickers = len(portfolio["tickers"])
     payload = _payload(experiment)
     if cancel is not None:
         cancel.check()
+    summary = payload.get("summary")
+    if isinstance(summary, dict) and "n_tickers" in summary:
+        payload["summary"] = {**summary, "n_tickers": n_tickers}
     payload["sample_meta"] = {
         "fingerprint": "sha256:demo",
-        "n_tickers": 48,
-        "n_rows": 48 * 720,
+        "n_tickers": n_tickers,
+        "n_rows": n_tickers * 720,
         "start": "2023-01-03T00:00:00+00:00",
         "end": "2025-12-01T00:00:00+00:00",
+        "portfolio": portfolio,
+        "missing_tickers": [],
+        "excluded": {},
     }
     return payload
 

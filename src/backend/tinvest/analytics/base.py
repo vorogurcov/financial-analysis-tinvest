@@ -20,6 +20,9 @@ class Analysis(ABC, Generic[ResultT]):
         self.config = config
         self._working: TypedFrame | None = None
         self._results: ResultT | None = None
+        #: Set by analyses with a cross-sectional threshold when the portfolio
+        #: is below the recommended size. ``None`` means "no caveat".
+        self.reliability_note: str | None = None
 
     @abstractmethod
     def prepare(self, candles: CandleFrame) -> TypedFrame:

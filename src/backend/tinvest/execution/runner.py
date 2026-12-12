@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict
-import hashlib
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -23,10 +22,11 @@ from tinvest.analytics.vol_forecast import VolForecastConfig, VolatilityForecast
 from tinvest.analytics.volume import VolumeConfig, VolumeImpact
 from tinvest.charts.spec import charts_to_dicts
 from tinvest.common.cancel import CancelToken, cancel_scope, check_cancel
-from tinvest.common.paths import project_root
-from tinvest.execution.sample import SampleBundle, SampleKey, sample_cache
+from tinvest.execution.model import SampleBundle, SampleKey, sample_meta
+from tinvest.execution.sample import sample_cache
 from tinvest.execution.summaries import summary_to_dict
-from tinvest.research.universe import universe_path
+from tinvest.portfolios.models import portfolio_from_sample
+from tinvest.research.universe import moscow_today
 
 
 def run_experiment(
@@ -37,8 +37,14 @@ def run_experiment(
     sample: dict[str, Any] | None,
     on_phase: Callable[[str], None] | None = None,
     cancel: CancelToken | None = None,
+    on_sample: Callable[[SampleBundle], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one experiment inside a cancellation scope."""
+    """Execute one experiment inside a cancellation scope.
+
+    ``on_sample`` is an optional hook that receives the built sample before any
+    analytics run. The runner itself knows nothing about storage: the API and
+    the TUI pass a ClickHouse publisher through it.
+    """
     if sample is None:
         raise ValueError("sample parameters are required")
     with cancel_scope(cancel):
@@ -48,6 +54,7 @@ def run_experiment(
             params=params,
             sample=sample,
             on_phase=on_phase,
+            on_sample=on_sample,
         )
 
 
@@ -58,13 +65,17 @@ def _execute(
     params: dict[str, Any],
     sample: dict[str, Any],
     on_phase: Callable[[str], None] | None,
+    on_sample: Callable[[SampleBundle], None] | None = None,
 ) -> dict[str, Any]:
+    portfolio = portfolio_from_sample(sample)
     key = SampleKey(
-        lookback_days=int(sample.get("lookback_days", 1095)),
+        # The collection window is a constant of the collector, not a form
+        # field: a stale ``lookback_days`` in an old chat is simply ignored.
+        as_of=moscow_today(),
         min_bars=int(sample.get("min_bars", 252)),
-        max_names=int(sample.get("max_names", 80)),
         return_jump=float(sample.get("return_jump", 0.5)),
         refresh=bool(sample.get("refresh", False)),
+        tickers=tuple(sorted(portfolio["tickers"])),
     )
     check_cancel()
     if on_phase is not None:
@@ -73,6 +84,12 @@ def _execute(
     # it is where a cancelled run stops.
     bundle = sample_cache.get_or_build(token, key)
     check_cancel()
+    if bundle.panel.empty:
+        raise ValueError(f"Портфель «{portfolio['name']}»: нет данных ни по одному тикеру")
+    if on_sample is not None:
+        # Exactly once per run, before analytics. Exceptions propagate: the
+        # caller's policy decides whether a publication failure is fatal.
+        on_sample(bundle)
     if on_phase is not None:
         on_phase("running")
 
@@ -88,36 +105,41 @@ def _execute(
         raise ValueError(f"Unknown experiment: {experiment}")
     result = runner(bundle=bundle, params=params)
     check_cancel()
-    result.setdefault("sample_meta", sample_meta(bundle))
+    meta = result.setdefault("sample_meta", sample_meta(bundle))
+    _annotate_portfolio_meta(result, meta, bundle, portfolio)
     return result
 
 
-def sample_meta(bundle: SampleBundle) -> dict[str, Any]:
-    """Describe the sample that was actually used for the run.
+def _annotate_portfolio_meta(
+    result: dict[str, Any],
+    meta: dict[str, Any],
+    bundle: SampleBundle,
+    portfolio: dict[str, Any],
+) -> None:
+    """Attach the requested portfolio and what actually made it into the panel.
 
-    The fingerprint is a structural identity (tickers, date range, row count)
-    rather than a hash of every return. It is cheap, stable across processes
-    and good enough to warn when two runs were made on different samples.
+    ``portfolio`` is the request; ``missing_tickers`` are the names with no
+    data at all, and ``excluded`` carries the universe reason for the requested
+    names that were fetched but not included. This is a snapshot: renaming or
+    deleting the portfolio later never rewrites a saved run.
     """
-    panel = pd.DataFrame(bundle.panel)
-    tickers = sorted(str(value) for value in panel["ticker"].unique())
-    times = pd.to_datetime(panel["time"], utc=True, errors="coerce")
-    start = times.min()
-    end = times.max()
-    digest = hashlib.sha256()
-    digest.update("\n".join(tickers).encode("utf-8"))
-    digest.update(
-        f"|{start.isoformat() if pd.notna(start) else ''}"
-        f"|{end.isoformat() if pd.notna(end) else ''}"
-        f"|{len(panel)}".encode("utf-8")
-    )
-    return {
-        "fingerprint": f"sha256:{digest.hexdigest()[:16]}",
-        "n_tickers": len(tickers),
-        "n_rows": int(len(panel)),
-        "start": start.isoformat() if pd.notna(start) else None,
-        "end": end.isoformat() if pd.notna(end) else None,
-    }
+    meta["portfolio"] = portfolio
+    actual = {str(value) for value in pd.DataFrame(bundle.panel)["ticker"].unique()}
+    requested = set(portfolio["tickers"])
+    meta["missing_tickers"] = sorted(requested - actual)
+    universe = pd.DataFrame(bundle.universe)
+    if universe.empty or "ticker" not in universe.columns:
+        meta["excluded"] = {}
+    else:
+        excluded = universe.loc[
+            (~universe["included"].astype(bool)) & universe["ticker"].astype(str).isin(requested)
+        ]
+        meta["excluded"] = {
+            str(row.ticker): str(row.exclude_reason) for row in excluded.itertuples()
+        }
+    if meta["missing_tickers"]:
+        note = f"Тикеры портфеля без данных: {', '.join(meta['missing_tickers'])}."
+        result["message"] = f"{result['message']} {note}" if result.get("message") else note
 
 
 def _run_distribution(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[str, Any]:
@@ -125,10 +147,12 @@ def _run_distribution(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[s
     with tempfile.TemporaryDirectory() as tmp:
         figures = Path(tmp) / "figures"
         figures.mkdir(parents=True, exist_ok=True)
+        # The metrics need the catalog of *this* sample, and it is handed over
+        # in memory: no market file is read or written by the working path.
         analysis = ReturnDistribution(
             DistributionConfig(
                 figures_dir=figures,
-                universe_path=universe_path(project_root()),
+                universe=bundle.universe,
             )
         )
         analysis.prepare(bundle.panel)
@@ -188,7 +212,7 @@ def _run_correlation(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[st
     return {
         "summary": summary_to_dict(analysis.get_summary()),
         "charts": charts_to_dicts(analysis.chart_specs()),
-        "message": None,
+        "message": analysis.reliability_note,
     }
 
 
@@ -210,7 +234,7 @@ def _run_hypotheses(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[str
     return {
         "summary": [asdict(item) for item in summaries],
         "charts": charts_to_dicts(analysis.chart_specs()),
-        "message": None,
+        "message": analysis.reliability_note,
     }
 
 
@@ -240,6 +264,9 @@ def _run_vol_forecast(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[s
         message = "Прогноз пропущен: порог качества данных не пройден."
     elif summary.hgb_beats_baseline is False:
         message = "Модель не улучшает опору на уже наблюдаемую волатильность."
+    note = analysis.reliability_note
+    if note:
+        message = f"{message} {note}" if message else note
     return {
         "summary": summary_to_dict(summary),
         "charts": charts_to_dicts(charts),

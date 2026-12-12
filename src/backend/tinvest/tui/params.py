@@ -120,7 +120,7 @@ def defaults(experiment_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
 def split_key(key: str, experiment_id: str) -> tuple[str, str] | None:
     """Resolve a user key to ``(section, name)``.
 
-    Accepted forms: ``sample.lookback_days``, ``<experiment>.horizon`` and a
+    Accepted forms: ``sample.min_bars``, ``<experiment>.horizon`` and a
     bare ``horizon`` (experiment first, then sample). Returns ``None`` when the
     key is unknown in both sections.
     """
@@ -171,9 +171,18 @@ def params_table_rows(
     experiment_id: str,
     sample: dict[str, Any],
     params: dict[str, Any],
+    *,
+    portfolio: str = "",
 ) -> list[list[str]]:
+    """Rows of the `/params show` table; the active portfolio comes first.
+
+    The portfolio is context, not a sample field: it is set by `/portfolio`,
+    so it is shown but never parsed back into ``sample``.
+    """
     experiment = get_experiment(experiment_id)
     rows: list[list[str]] = []
+    if portfolio:
+        rows.append(["portfolio", portfolio])
     for field in SAMPLE_FIELDS:
         rows.append([f"sample.{field.name}", format_value(sample.get(field.name, field.default))])
     for field in (experiment or {}).get("fields") or []:

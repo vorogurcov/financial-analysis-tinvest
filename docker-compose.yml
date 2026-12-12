@@ -22,6 +22,35 @@ services:
     # ports:
     #   - "${TINVEST_POSTGRES_PORT:-5432}:5432"
 
+  clickhouse:
+    # LTS branch; pin the exact patch after `docker manifest inspect` when
+    # upgrading (25.8 is LTS, release call 2025-08-28).
+    image: clickhouse/clickhouse-server:25.8-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: ${TINVEST_CLICKHOUSE_DB:-tinvest}
+      CLICKHOUSE_USER: ${TINVEST_CLICKHOUSE_USER:-tinvest}
+      CLICKHOUSE_PASSWORD: ${TINVEST_CLICKHOUSE_PASSWORD:-tinvest}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    healthcheck:
+      # clickhouse-client is always present in the image; wget in alpine is
+      # busybox, whose --spider support is a lottery.
+      test:
+        - CMD-SHELL
+        - >-
+          clickhouse-client --user "$${CLICKHOUSE_USER}"
+          --password "$${CLICKHOUSE_PASSWORD}" --query "SELECT 1" >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    # The port is published only for local development (DBeaver,
+    # clickhouse-client and the TUI/API started from the host).
+    # Do not publish it in production.
+    ports:
+      - "${TINVEST_CLICKHOUSE_HTTP_PORT:-8123}:8123"
+
   backend:
     build:
       context: ./src/backend
@@ -39,25 +68,25 @@ services:
       TINVEST_RUN_STORE: ${TINVEST_RUN_STORE:-postgres}
       TINVEST_OWNER_HOST: backend
       TINVEST_DATABASE_URL: postgresql://${TINVEST_POSTGRES_USER:-tinvest}:${TINVEST_POSTGRES_PASSWORD:-tinvest}@db:5432/${TINVEST_POSTGRES_DB:-tinvest}
+      # A dash, not :-: an explicitly empty variable must DISABLE publication.
+      TINVEST_CLICKHOUSE_HOST: ${TINVEST_CLICKHOUSE_HOST-clickhouse}
+      TINVEST_CLICKHOUSE_PORT: "8123"
+      TINVEST_CLICKHOUSE_DB: ${TINVEST_CLICKHOUSE_DB:-tinvest}
+      TINVEST_CLICKHOUSE_USER: ${TINVEST_CLICKHOUSE_USER:-tinvest}
+      TINVEST_CLICKHOUSE_PASSWORD: ${TINVEST_CLICKHOUSE_PASSWORD:-tinvest}
     ports:
       - "8000:8000"
     volumes:
-      # Скачанные свечи и universe переживают пересоздание контейнера.
-      # В PostgreSQL они не пишутся.
+      # История прогонов (file-store) и demo-состояние переживают пересоздание
+      # контейнера. Рыночные данные (свечи, каталог, панель) живут только в
+      # ClickHouse и в файлах больше не пишутся.
       - ./src/backend/data:/app/data
     depends_on:
       db:
         condition: service_healthy
-
-  frontend:
-    build:
-      context: ./src/frontend
-      dockerfile: Dockerfile
-    image: tinvest-frontend:local
-    env_file:
-      - ./src/frontend/.env
-    ports:
-      - "5173:80"
+      clickhouse:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  clickhouse_data:

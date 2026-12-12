@@ -1,4 +1,4 @@
-"""Typed chart payloads for the web UI."""
+"""Typed chart payloads for the TUI and API."""
 
 from __future__ import annotations
 

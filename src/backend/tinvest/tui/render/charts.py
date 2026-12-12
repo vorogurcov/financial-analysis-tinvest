@@ -373,7 +373,7 @@ def _histogram_chart(
         line.append(_bar(mass, maximum, bar_width, unicode=unicode), style="cyan" if color else "")
         lines.append(line)
     if chart.get("reference_line"):
-        lines.append(Text("Пунктиром в web показано нормальное распределение N(0,1).", style="dim"))
+        lines.append(Text("Пунктиром показано нормальное распределение N(0,1).", style="dim"))
     if chart.get("y_label"):
         lines.append(Text(str(chart["y_label"]), style="dim"))
     return Group(*lines)

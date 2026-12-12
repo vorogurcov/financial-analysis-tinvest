@@ -12,7 +12,7 @@ from tinvest.analytics.distribution import DistributionConfig, ReturnDistributio
 from tinvest.charts.spec import chart_to_dict
 from tinvest.client.frames import CandleFrame
 from tinvest.research.panel import load_panel
-from tinvest.research.universe import UniverseFrame, universe_path
+from tinvest.research.universe import UniverseFrame, read_universe, universe_path
 from tinvest.storage import write_candles
 
 
@@ -88,7 +88,7 @@ def test_distribution_chart_specs_on_synthetic_panel(tmp_path: Path) -> None:
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=tmp_path / "figures",
-            universe_path=universe_path(tmp_path),
+            universe=read_universe(tmp_path),
         )
     )
     analysis.prepare(panel)

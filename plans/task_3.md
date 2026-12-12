@@ -79,6 +79,8 @@ pair_corr_t = a + b * market_rv_t + e_t
 
 `CorrelationConfig`: `min_overlap = 60`, `window = 63`, `min_names_in_window = 20`, `min_returns_in_window = 50`, `stress_threshold = -0.02`, `min_stress_days = 15`, `min_regression_rows = 100`.
 
+В режиме портфелей `min_names_in_window` — рекомендуемый минимум: на меньшем портфеле окно считается по фактическому числу имён (не меньше двух), а в лог и в карточку прогона пишется предупреждение о менее надёжных результатах (`plans/portfolios.md`, §7.2).
+
 `prepare` принимает панель и `MarketFrame`. `analyze` строит пары, окна, режимы и регрессию. `CorrelationSummary`: средняя попарная корреляция на полной выборке, коэффициент `b`, его p-value, средняя `pair_corr` в `low_vol` и в `high_vol`, число пар.
 
 Независимый рыночный ряд (другой источник индекса) в класс не передаётся.

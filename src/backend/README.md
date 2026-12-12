@@ -1,6 +1,7 @@
 # Backend (FastAPI + T-Invest API)
 
-Python-часть проекта: аналитика, загрузка свечей и HTTP API для веб-интерфейса.
+Python-часть проекта: аналитика, загрузка свечей, HTTP API и терминальный
+интерфейс (TUI).
 
 ## Локальный запуск
 
@@ -55,9 +56,9 @@ data/state/runs/
     run.json       # params, sample, git, status, summary, charts, message, error
 ```
 
-`run.json` — источник истины для файловой истории. Большие аналитические
-таблицы сюда не пишутся: для них позже будет отдельный адаптер (ClickHouse), а
-метаданные прогона останутся компактными и изменяемыми.
+`run.json` — источник истины для файловой истории. Рыночные данные сюда не
+пишутся: они живут в ClickHouse (см. ниже), а метаданные прогона остаются
+компактными и изменяемыми.
 
 Путь можно переопределить переменной `TINVEST_RUNS_DIR`.
 
@@ -92,8 +93,8 @@ DSN берётся из `TINVEST_DATABASE_URL`, fallback — `TINVEST_DB_DSN`. �
 могут стартовать одновременно.
 
 Что хранится в БД: только запись прогона (`params`, `sample`, `summary`,
-`charts`, `artifacts`, git/owner-метаданные). Свечи, панели и parquet/CSV в
-`data/processed` остаются файловыми. Чаты и `tui.json` тоже пока файловые.
+`charts`, `artifacts`, git/owner-метаданные). Свечи, каталог и панели в БД не
+пишутся — они в ClickHouse. Чаты, портфели и `tui.json` остаются файловыми.
 
 #### Запуск с PostgreSQL локально
 
@@ -164,6 +165,131 @@ uv run python -m tinvest.runs.pg_import \
 FastAPI. Поэтому будущие TUI и MCP-адаптер смогут вызывать те же
 `RunService` и `run_experiment` без второго контура исполнения.
 
+## Рыночные данные (ClickHouse)
+
+ClickHouse — **единственный источник истины** для рыночных данных. Файловые
+`data/processed/*.parquet`, `universe.parquet`, `dropped_returns.csv` и
+`fetch_errors.csv` остались в коде как законсервированная реализация: они
+покрыты тестами, но рабочий путь их не читает и не пишет.
+
+`RunStore` при этом остаётся компактным и изменяемым: он хранит только запись
+прогона, а тяжёлые данные — в ClickHouse.
+
+| Слой | Что хранит | Где |
+| --- | --- | --- |
+| `runs` | метаданные прогона, `summary`, `charts`, `artifacts` | PostgreSQL или `run.json` |
+| `candles_daily` | сырые дневные свечи, `(ticker, class_code, time)` | ClickHouse (слой 1, истина) |
+| `universe_catalog` / `universe_builds` | снапшоты каталога портфеля и реестр сборок | ClickHouse (слой 1) |
+| `fetch_errors` / `dropped_returns` | журналы сбоев загрузки и отброшенных доходностей | ClickHouse (слой 1) |
+| `panel_daily` / `market_daily` / `sample_publications` | воспроизводимые снимки панели и рынка | ClickHouse (слой 2) |
+
+Порядок одного live-прогона: `market.ingest` докачивает свечи → `MarketService`
+собирает каталог и панель из прочитанных из ClickHouse свечей → `publish_sample`
+пишет снимок → фреймы читаются обратно (`reader.read_panel` / `read_market`) и
+только после этого попадают в аналитику. Единственный писатель снимка — сервис;
+обёртка `with_analytics_store` только форвардит артефакты в прогон.
+
+Схема: `0001_initial` (снимки) и `0002_market_source` (свечи, каталог,
+журналы). Миграции идемпотентны и применяются при первой сборке.
+
+### Включение
+
+ClickHouse обязателен для live-сбора: пустой `TINVEST_CLICKHOUSE_HOST` — это
+ошибка с понятным текстом при сборке сэмпла и `503` на `/api/tickers`, а не
+пустой результат. Demo TUI, API и юнит-тесты работают без сервера, потому что
+настройки читаются лениво и драйвер не импортируется на уровне модуля.
+
+Переменные (см. `.env.example`):
+
+| Переменная | По умолчанию | Смысл |
+| --- | --- | --- |
+| `TINVEST_CLICKHOUSE_HOST` | — | обязателен для live; пусто = live недоступен |
+| `TINVEST_CLICKHOUSE_PORT` | `8123` | HTTP-порт |
+| `TINVEST_CLICKHOUSE_USER` | `default` | пользователь |
+| `TINVEST_CLICKHOUSE_PASSWORD` | `""` | пароль, в `repr`/логи не попадает |
+| `TINVEST_CLICKHOUSE_DB` | `tinvest` | база, создаётся при первом обращении |
+| `TINVEST_CLICKHOUSE_SECURE` | `0` | `1` → HTTPS |
+| `TINVEST_CLICKHOUSE_REQUIRED` | `0` | legacy, игнорируется: ошибка ClickHouse фатальна |
+
+В Docker сервис `clickhouse` поднимается вместе с остальными, а `backend` ждёт
+его healthcheck. Порт `8123` наружу не публикуется; для DBeaver или
+`clickhouse-client` с хоста раскомментируйте `ports` у сервиса `clickhouse`.
+
+### Окно сбора и докачка
+
+`MARKET_HISTORY_DAYS = 730` — константа: столько качается для бумаги без
+истории (и при `refresh=True`). Это минимум, не потолок: накопленная история не
+удаляется и не сужается, панель и оценки читают всё, что есть в `candles_daily`.
+
+- существующая бумага докачивает `(max_time, now]`, последний бар перекрывается
+  (он мог быть незакрытым);
+- сбой докачки при наличии истории — degraded: warning в лог, запись в
+  `fetch_errors`, бумага остаётся в панели; `fetch_error` — только когда данных
+  нет вообще;
+- `refresh` перезагружает окно, но не сужает историю;
+- если в каталог не попала ни одна бумага, сервис пишет warning: молчаливый
+  пустой прогон недопустим.
+
+### `sample_id`, `catalog_id` и реестры
+
+- `sample_fingerprint` — структурный отпечаток (`sha256:` + 16 hex): тикеры,
+  даты, число строк. Только для сверки прогонов.
+- `sample_id` — содержательный хеш панели и рынка (`sha256:` + 32 hex). Снимок
+  идемпотентен по нему: повторный прогон ничего не вставляет, а
+  `ReplacingMergeTree` схлопывает случайные дубли.
+- `catalog_id` — тот же приём для каталога: повторная сборка идентичного
+  каталога не плодит записи в `universe_builds`.
+
+Активный срез — строка `sample_publications` с максимальным `published_at`
+(tie-break — `sample_id`). Все чтения идут с `FINAL`: `ReplacingMergeTree`
+дедуплицирует только при мерже, а только что записанная строка должна читаться
+сразу.
+
+Пример запроса из ClickHouse:
+
+```sql
+SELECT ticker, count() AS days
+FROM panel_daily FINAL
+WHERE sample_id = (
+    SELECT sample_id FROM sample_publications FINAL
+    ORDER BY published_at DESC, sample_id DESC LIMIT 1
+)
+GROUP BY ticker ORDER BY ticker LIMIT 10;
+
+SELECT time, close, volume
+FROM candles_daily FINAL
+WHERE ticker = 'SBER' AND class_code = 'TQBR'
+ORDER BY time;
+```
+
+### Cold start
+
+Backfill не делается: ClickHouse стартует пустым, и первый live-прогон сам
+скачивает два года истории. Это ожидаемо долго (сотни запросов к API плюс
+пауза между инструментами), последующие прогоны докачивают только хвост, а
+повторный прогон в тот же день берёт сэмпл из кэша (`SampleKey.as_of`).
+`data/processed` при этом не создаётся; старые файлы можно удалить вручную.
+
+### Legacy-инвентарь
+
+`tinvest.storage`, файловые `build_universe`/`read_universe`/`included_tickers`/
+`universe_path`/`fetch_errors_path`/`processed_dir` в `tinvest.research.universe`,
+`load_panel`/`dropped_returns_path` в `tinvest.research.panel` и ручная команда
+`tinvest.clickhouse.import_parquet` остаются в репозитории, покрыты тестами и не
+участвуют в рабочем пути. Гарантию даёт AST guard-тест
+`tests/test_no_legacy_file_market_path.py`.
+
+Тесты ClickHouse помечены `clickhouse`, гоняются только с отдельной базой и
+пропускаются без `TINVEST_TEST_CLICKHOUSE_HOST`:
+
+```bash
+TINVEST_TEST_CLICKHOUSE_HOST=localhost \
+TINVEST_TEST_CLICKHOUSE_USER=tinvest \
+TINVEST_TEST_CLICKHOUSE_PASSWORD=tinvest \
+TINVEST_TEST_CLICKHOUSE_DB=tinvest_test \
+uv run pytest -m clickhouse
+```
+
 ## TUI
 
 ```bash
@@ -196,6 +322,8 @@ Workbench, вкладок и Run Viewer нет.
 data/state/
   runs/<timestamp>_<experiment>_<id>/run.json
   chats/<uuid>.json          # лента, контекст, история команд
+  portfolios/default.json    # канонический портфель из 15 тикеров
+  portfolios/<id>.json       # остальные портфели
   tui.json                   # тема, режим вывода, последний чат
 ```
 
@@ -208,6 +336,8 @@ data/state/
 | Команда | Назначение |
 | --- | --- |
 | `/new [name]`, `/chats`, `/rename <name>` | Чаты: создать, переключить, переименовать |
+| `/portfolios` | Пикер портфелей: переключение, создание, имя, состав, удаление двойным `d` |
+| `/portfolio [show\|use\|new\|edit\|rename\|add\|remove] …` | Активный портфель: показать, переключить, создать, изменить состав |
 | `/experiment [id]` | Пикер экспериментов с описаниями или прямой выбор |
 | `/volume`, `/correlation`, … | Прямой выбор эксперимента (запуск — отдельно) |
 | `/params [show\|reset\|set k v]`, `/set k v` | Параметры из `FieldSpec` |
@@ -220,6 +350,26 @@ data/state/
 
 Строка без `/` — заметка в журнал, а не команда. Неизвестная команда даёт
 ошибку с подсказкой (`/ran` → `/run`) и не запускает ничего.
+
+### Портфели
+
+Портфель — именованный набор тикеров, по которому идёт прогон. Чат хранит
+`portfolio_id`; прогон фиксирует снимок в `run.sample.portfolio`, поэтому
+правка или удаление портфеля не меняет историю, а `/clone` переносит портфель
+в чат. При первом запуске создаётся `default` из 15 бумаг и защищён от
+удаления, переименования и правки состава (файл самовосстанавливается).
+Пустой портфель и пустой кортеж тикеров запрещены, кап — 500 имён.
+
+Режима «весь рынок» больше нет: `research __main__` собирает выборку по
+`default`, а `TINVEST_RESEARCH_MAX_NAMES` не читается. Эксперименты
+`correlation`, `hypotheses` и `vol_forecast` рассчитаны на кросс-секцию
+(20/15/40 имён): на меньшем портфеле они выполняются, но пишут жёлтое
+предупреждение в `/log` и в карточку прогона о менее надёжных результатах.
+
+Каталог хранится снапшотами по `catalog_id`, поэтому одновременные прогоны
+разных портфелей из TUI и API больше не перетирают друг друга: `/api/tickers`
+показывает включённые бумаги последней сборки, `research __main__` работает по
+своему каталогу, а старые снапшоты остаются в ClickHouse.
 
 ### Клавиши
 

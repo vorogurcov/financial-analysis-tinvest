@@ -26,7 +26,6 @@ EXCLUDE_FILTER = "filter"
 EXCLUDE_FETCH_ERROR = "fetch_error"
 EXCLUDE_TOO_FEW_BARS = "too_few_bars"
 EXCLUDE_ZERO_TURNOVER = "zero_turnover"
-EXCLUDE_OVER_CAP = "over_cap"
 
 RETRY_PAUSES_S = (1.0, 2.0, 4.0)
 BETWEEN_INSTRUMENTS_S = 0.2
@@ -178,15 +177,15 @@ def select_included(
     evaluations: list[CandidateEval],
     *,
     min_bars: int,
-    max_names: int,
 ) -> dict[str, str]:
     """Map ticker → exclude_reason (empty string means included).
 
-    Candidates must already have been fetched successfully. Reasons are
-    ``too_few_bars``, ``zero_turnover``, ``over_cap``, or ``""``.
+    Candidates must already have been fetched successfully and already belong
+    to the requested portfolio, so there is no turnover cap any more: every
+    ticker that has enough bars and some turnover is included. Reasons are
+    ``too_few_bars``, ``zero_turnover``, or ``""``.
     """
     reasons: dict[str, str] = {}
-    eligible: list[CandidateEval] = []
     for item in evaluations:
         if item.n_bars < min_bars:
             reasons[item.ticker] = EXCLUDE_TOO_FEW_BARS
@@ -194,13 +193,7 @@ def select_included(
         if item.median_turnover_rub <= 0:
             reasons[item.ticker] = EXCLUDE_ZERO_TURNOVER
             continue
-        eligible.append(item)
-    eligible.sort(key=lambda row: (-row.median_turnover_rub, row.ticker))
-    for index, item in enumerate(eligible):
-        if index < max_names:
-            reasons[item.ticker] = ""
-        else:
-            reasons[item.ticker] = EXCLUDE_OVER_CAP
+        reasons[item.ticker] = ""
     return reasons
 
 
@@ -243,7 +236,22 @@ def build_universe(
     *,
     root: Path | None = None,
 ) -> UniverseFrame:
-    """Filter TQBR shares, fetch candles, and write ``universe.parquet``."""
+    """Build the catalog of one portfolio and write ``universe.parquet``.
+
+    The catalog is narrowed to ``settings.tickers``: only those cards are kept,
+    only their candles are fetched, and ``included`` then means "passed the
+    bar/turnover checks" rather than "made the turnover top-N". A ticker that
+    is absent from the API (or filtered out by the share-card rules) is a
+    warning, not a failure — one missing name must not stop the sweep.
+
+    Known limitation (P1-5): ``universe.parquet`` is one file per project, and
+    the last builder wins. Two processes running different portfolios at the
+    same time (TUI and API) will overwrite each other's catalog. Analysis is no
+    longer affected because the panel is built from the freshly built frame,
+    but ``/api/tickers``, ``import_parquet`` and ``research __main__`` read
+    whatever was written last. Running different portfolios concurrently is not
+    supported yet.
+    """
     settings = config if config is not None else ResearchConfig()
     base = Path(root) if root is not None else project_root()
     out_dir = processed_dir(base)
@@ -263,6 +271,15 @@ def build_universe(
 
     cards = [card_row(share) for share in shares if passes_card_filter(share)]
     cards.sort(key=lambda row: str(row["ticker"]))
+
+    wanted = set(settings.tickers)
+    cards = [card for card in cards if str(card["ticker"]) in wanted]
+    missing = sorted(wanted - {str(card["ticker"]) for card in cards})
+    if missing:
+        logger.warning(
+            "Тикеры портфеля отсутствуют в каталоге TQBR: %s",
+            ", ".join(missing),
+        )
 
     evaluations: list[CandidateEval] = []
     fetch_errors: list[dict[str, str]] = []
@@ -306,11 +323,7 @@ def build_universe(
             )
         )
 
-    selection = select_included(
-        evaluations,
-        min_bars=settings.min_bars,
-        max_names=settings.max_names,
-    )
+    selection = select_included(evaluations, min_bars=settings.min_bars)
     reasons.update(selection)
 
     rows: list[dict[str, object]] = []

@@ -60,10 +60,12 @@ def build_service(
     )
     runners = {"demo": demo_run_experiment}
     if not demo:
-        # Keep --demo startup free of matplotlib and the analytics package.
+        # Keep --demo startup free of matplotlib, the analytics package and the
+        # ClickHouse wiring; the decorator is a no-op without the env host.
+        from tinvest.clickhouse.wiring import with_analytics_store
         from tinvest.execution import run_experiment
 
-        runners["live"] = run_experiment
+        runners["live"] = with_analytics_store(run_experiment)
     service = RunService(
         store=store,
         runners=runners,

@@ -1,4 +1,4 @@
-"""FastAPI application for the experiments web UI."""
+"""FastAPI application for Tinvest experiments."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from tinvest.catalog import get_experiment, list_experiments
 from tinvest.api.runs import run_manager
+from tinvest.clickhouse.catalog import included_tickers
+from tinvest.clickhouse.errors import ClickHouseError
 from tinvest.common.paths import project_root
-from tinvest.research.universe import included_tickers
 from tinvest.runs.service import RunService
 
 logger = logging.getLogger(__name__)
@@ -33,14 +33,6 @@ def _load_env() -> None:
     env_path = project_root() / ".env"
     if env_path.is_file():
         load_dotenv(env_path)
-
-
-def _cors_origins() -> list[str]:
-    raw = os.getenv(
-        "TINVEST_CORS_ORIGINS",
-        "http://127.0.0.1:5173,http://localhost:5173",
-    )
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
 def _load_token() -> str:
@@ -76,13 +68,6 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
             raise
         logger.exception("Could not recover interrupted runs")
     app = FastAPI(title="Tinvest Experiments", version="0.1.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_cors_origins(),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -94,7 +79,16 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
 
     @app.get("/api/tickers")
     def tickers() -> list[dict[str, str]]:
-        return included_tickers(project_root())
+        # The catalog lives in ClickHouse. An unavailable store is a 503 with a
+        # text, never ``[]``: an empty list would disguise a misconfiguration
+        # as "no instruments".
+        try:
+            return included_tickers()
+        except ClickHouseError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Каталог бумаг недоступен: {exc}",
+            ) from exc
 
     @app.post("/api/runs")
     def start_run(body: RunRequest) -> dict[str, str]:

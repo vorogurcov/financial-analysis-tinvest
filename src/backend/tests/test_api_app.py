@@ -78,3 +78,63 @@ def test_postgres_recovery_failure_is_fatal(tmp_path) -> None:
 
     with pytest.raises(RuntimeError, match="unreachable"):
         create_app(make_service(BrokenPostgresStore(), tmp_path))
+
+
+# ----------------------------------------------------------------------
+# /api/tickers: the catalog lives in ClickHouse
+
+
+def _client(tmp_path):
+    from tinvest.api.app import create_app
+
+    return TestClient(create_app(make_service(FileRunStore(tmp_path / "runs"), tmp_path)))
+
+
+def test_tickers_without_clickhouse_is_503_not_empty(tmp_path) -> None:
+    # The autouse fixture hides TINVEST_CLICKHOUSE_HOST: a live catalog cannot
+    # be read, and an empty list would disguise that as "no instruments".
+    response = _client(tmp_path).get("/api/tickers")
+
+    assert response.status_code == 503
+    assert "Каталог бумаг недоступен" in response.json()["detail"]
+
+
+def test_tickers_unreachable_clickhouse_is_503(tmp_path, monkeypatch) -> None:
+    from tinvest.api import app as app_module
+    from tinvest.clickhouse.errors import ClickHouseUnavailable
+
+    def boom():
+        raise ClickHouseUnavailable("ClickHouse is unreachable at http://localhost:8123")
+
+    monkeypatch.setattr(app_module, "included_tickers", boom)
+
+    response = _client(tmp_path).get("/api/tickers")
+
+    assert response.status_code == 503
+    assert "unreachable" in response.json()["detail"]
+
+
+def test_tickers_returns_the_catalog(tmp_path, monkeypatch) -> None:
+    from tinvest.api import app as app_module
+
+    monkeypatch.setattr(
+        app_module,
+        "included_tickers",
+        lambda: [{"ticker": "SBER", "name": "Сбербанк", "sector": "banks"}],
+    )
+
+    response = _client(tmp_path).get("/api/tickers")
+
+    assert response.status_code == 200
+    assert response.json()[0]["ticker"] == "SBER"
+
+
+def test_tickers_empty_catalog_is_an_empty_list(tmp_path, monkeypatch) -> None:
+    from tinvest.api import app as app_module
+
+    monkeypatch.setattr(app_module, "included_tickers", lambda: [])
+
+    response = _client(tmp_path).get("/api/tickers")
+
+    assert response.status_code == 200
+    assert response.json() == []
