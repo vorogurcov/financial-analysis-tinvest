@@ -1,4 +1,4 @@
-"""FastAPI application for the experiments web UI."""
+"""FastAPI application for Tinvest experiments."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from tinvest.catalog import get_experiment, list_experiments
@@ -33,14 +32,6 @@ def _load_env() -> None:
     env_path = project_root() / ".env"
     if env_path.is_file():
         load_dotenv(env_path)
-
-
-def _cors_origins() -> list[str]:
-    raw = os.getenv(
-        "TINVEST_CORS_ORIGINS",
-        "http://127.0.0.1:5173,http://localhost:5173",
-    )
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
 def _load_token() -> str:
@@ -76,13 +67,6 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
             raise
         logger.exception("Could not recover interrupted runs")
     app = FastAPI(title="Tinvest Experiments", version="0.1.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_cors_origins(),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     @app.get("/api/health")
     def health() -> dict[str, str]:

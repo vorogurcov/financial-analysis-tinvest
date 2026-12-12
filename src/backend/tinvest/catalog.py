@@ -1,4 +1,4 @@
-"""Experiment catalog and form field schemas for the web UI."""
+"""Experiment catalog and form field schemas for the TUI and API."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ FieldType = Literal["number", "integer", "boolean", "string"]
 
 @dataclass(frozen=True)
 class FieldSpec:
-    """One editable parameter, shared by the web form, the TUI form and hints.
+    """One editable parameter, shared by the TUI form, the API and hints.
 
     ``visible_if`` maps another field name to the value that must be present for
     this field to be shown (``{"compare": True}``). ``options`` is a closed set
