@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import re
 from typing import Any
 
@@ -94,7 +95,7 @@ def test_return_jump_is_not_part_of_the_identity(make_bundle) -> None:
     from tinvest.execution.sample import SampleKey
 
     other_key = SampleKey(
-        lookback_days=0,
+        as_of=date(2024, 1, 1),
         min_bars=0,
         return_jump=0.9,
         refresh=False,

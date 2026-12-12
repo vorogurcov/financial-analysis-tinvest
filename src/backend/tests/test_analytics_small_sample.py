@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 import logging
 from pathlib import Path
 
@@ -65,7 +66,7 @@ def _panel(n_tickers: int, n_days: int, *, seed: int = 0) -> PanelFrame:
 
 def _bundle(panel: PanelFrame) -> SampleBundle:
     return SampleBundle(
-        key=SampleKey(lookback_days=0, min_bars=0, return_jump=0.5, refresh=False, tickers=()),
+        key=SampleKey(as_of=date(2024, 1, 1), min_bars=0, return_jump=0.5, refresh=False, tickers=()),
         universe=_universe(),
         panel=panel,
         market=equal_weight_market(panel),

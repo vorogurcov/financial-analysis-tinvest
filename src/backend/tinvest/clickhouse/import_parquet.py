@@ -41,7 +41,7 @@ from tinvest.common.paths import project_root
 from tinvest.execution.sample import SampleBundle, SampleKey
 from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
 from tinvest.research.panel import equal_weight_market, load_panel
-from tinvest.research.universe import read_universe
+from tinvest.research.universe import moscow_today, read_universe
 
 #: CLI flag -> environment variable. Passing a flag is a process-wide override.
 _OVERRIDES = (
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     market = equal_weight_market(panel)
     bundle = SampleBundle(
         key=SampleKey(
-            lookback_days=0,
+            as_of=moscow_today(),
             min_bars=0,
             return_jump=args.return_jump,
             refresh=False,

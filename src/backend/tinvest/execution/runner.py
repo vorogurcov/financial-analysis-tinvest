@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict
-import hashlib
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -23,9 +22,11 @@ from tinvest.analytics.vol_forecast import VolForecastConfig, VolatilityForecast
 from tinvest.analytics.volume import VolumeConfig, VolumeImpact
 from tinvest.charts.spec import charts_to_dicts
 from tinvest.common.cancel import CancelToken, cancel_scope, check_cancel
-from tinvest.execution.sample import SampleBundle, SampleKey, sample_cache
+from tinvest.execution.model import SampleBundle, SampleKey, sample_meta
+from tinvest.execution.sample import sample_cache
 from tinvest.execution.summaries import summary_to_dict
 from tinvest.portfolios.models import portfolio_from_sample
+from tinvest.research.universe import moscow_today
 
 
 def run_experiment(
@@ -68,7 +69,9 @@ def _execute(
 ) -> dict[str, Any]:
     portfolio = portfolio_from_sample(sample)
     key = SampleKey(
-        lookback_days=int(sample.get("lookback_days", 1095)),
+        # The collection window is a constant of the collector, not a form
+        # field: a stale ``lookback_days`` in an old chat is simply ignored.
+        as_of=moscow_today(),
         min_bars=int(sample.get("min_bars", 252)),
         return_jump=float(sample.get("return_jump", 0.5)),
         refresh=bool(sample.get("refresh", False)),
@@ -139,48 +142,17 @@ def _annotate_portfolio_meta(
         result["message"] = f"{result['message']} {note}" if result.get("message") else note
 
 
-def sample_meta(bundle: SampleBundle) -> dict[str, Any]:
-    """Describe the sample that was actually used for the run.
-
-    The fingerprint is a structural identity (tickers, date range, row count)
-    rather than a hash of every return. It is cheap, stable across processes
-    and good enough to warn when two runs were made on different samples.
-    """
-    panel = pd.DataFrame(bundle.panel)
-    tickers = sorted(str(value) for value in panel["ticker"].unique())
-    times = pd.to_datetime(panel["time"], utc=True, errors="coerce")
-    start = times.min()
-    end = times.max()
-    digest = hashlib.sha256()
-    digest.update("\n".join(tickers).encode("utf-8"))
-    digest.update(
-        f"|{start.isoformat() if pd.notna(start) else ''}"
-        f"|{end.isoformat() if pd.notna(end) else ''}"
-        f"|{len(panel)}".encode("utf-8")
-    )
-    return {
-        "fingerprint": f"sha256:{digest.hexdigest()[:16]}",
-        "n_tickers": len(tickers),
-        "n_rows": int(len(panel)),
-        "start": start.isoformat() if pd.notna(start) else None,
-        "end": end.isoformat() if pd.notna(end) else None,
-    }
-
-
 def _run_distribution(*, bundle: SampleBundle, params: dict[str, Any]) -> dict[str, Any]:
     del params
     with tempfile.TemporaryDirectory() as tmp:
         figures = Path(tmp) / "figures"
         figures.mkdir(parents=True, exist_ok=True)
-        # The metrics need the catalog of *this* sample. ``universe.parquet`` on
-        # disk belongs to whichever portfolio was built last, so the sample
-        # frame is handed over through a private temporary parquet instead.
-        universe_file = Path(tmp) / "universe.parquet"
-        bundle.universe.to_parquet(universe_file, index=False)
+        # The metrics need the catalog of *this* sample, and it is handed over
+        # in memory: no market file is read or written by the working path.
         analysis = ReturnDistribution(
             DistributionConfig(
                 figures_dir=figures,
-                universe_path=universe_file,
+                universe=bundle.universe,
             )
         )
         analysis.prepare(bundle.panel)

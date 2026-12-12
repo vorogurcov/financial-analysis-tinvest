@@ -1,34 +1,30 @@
-"""Wire the ClickHouse publisher into a runner without touching the runner.
+"""Market-artifact forwarding for the live run.
 
-The decorated callable keeps the public runner signature (including
-``on_artifact``) and only registers an ``on_sample`` callback. No connection is
-made at decoration time: the actual decision happens inside the runner thread,
-after the sample is built, and is skipped entirely when the store is disabled.
+``wiring`` no longer publishes anything: the ClickHouse sample snapshot has a
+single writer, :class:`tinvest.market.service.MarketService`. ``build_sample``
+writes the snapshot and reads it back; the cache stores the result with the
+artifacts it produced. This decorator only forwards those artifacts to the run
+record, which removes the whole class of "two writers of one snapshot" errors
+(the old decorator could publish a *different* sample because it recomputed the
+content id from a bundle the service had already changed).
+
+No connection is made at decoration time, and a bundle without artifacts (a
+demo bundle, or a test double) adds nothing.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-import logging
 from typing import Any
 
-from tinvest.clickhouse.config import clickhouse_settings
-from tinvest.clickhouse.errors import ClickHouseError
-from tinvest.clickhouse.publish import publish_sample
 from tinvest.common.cancel import CancelToken
-from tinvest.execution.sample import SampleBundle
-
-logger = logging.getLogger(__name__)
+from tinvest.execution.model import SampleBundle
 
 RunnerFn = Callable[..., dict[str, Any]]
 
 
 def with_analytics_store(runner: RunnerFn) -> RunnerFn:
-    """Wrap a runner so each built sample is published to ClickHouse.
-
-    No connection is made here: the decorator only registers a callback; the
-    actual decision happens inside the runner thread, after the sample is built.
-    """
+    """Wrap a runner so the artifacts of the built sample reach the run record."""
 
     def wrapped(
         *,
@@ -48,21 +44,8 @@ def with_analytics_store(runner: RunnerFn) -> RunnerFn:
                 on_artifact(artifact)
 
         def on_sample(bundle: SampleBundle) -> None:
-            try:
-                for artifact in publish_sample(bundle):
-                    record(artifact)
-            except ClickHouseError as exc:
-                logger.exception("ClickHouse publication failed")
-                record(
-                    {
-                        "kind": "clickhouse",
-                        "status": "error",
-                        "error": str(exc)[:500],
-                    }
-                )
-                settings = clickhouse_settings()
-                if settings is not None and settings.required:
-                    raise
+            for artifact in bundle.artifacts or []:
+                record(dict(artifact))
 
         result = runner(
             experiment=experiment,

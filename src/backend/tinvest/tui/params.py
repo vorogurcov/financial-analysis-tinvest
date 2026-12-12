@@ -120,7 +120,7 @@ def defaults(experiment_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
 def split_key(key: str, experiment_id: str) -> tuple[str, str] | None:
     """Resolve a user key to ``(section, name)``.
 
-    Accepted forms: ``sample.lookback_days``, ``<experiment>.horizon`` and a
+    Accepted forms: ``sample.min_bars``, ``<experiment>.horizon`` and a
     bare ``horizon`` (experiment first, then sample). Returns ``None`` when the
     key is unknown in both sections.
     """

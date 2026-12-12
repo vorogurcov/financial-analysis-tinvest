@@ -46,9 +46,10 @@ services:
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     # The port is published only for local development (DBeaver,
-    # clickhouse-client from the host). Do not publish it in production.
-    # ports:
-    #   - "${TINVEST_CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    # clickhouse-client and the TUI/API started from the host).
+    # Do not publish it in production.
+    ports:
+      - "${TINVEST_CLICKHOUSE_HTTP_PORT:-8123}:8123"
 
   backend:
     build:
@@ -76,22 +77,15 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # Скачанные свечи и universe переживают пересоздание контейнера.
-      # В PostgreSQL они не пишутся.
+      # История прогонов (file-store) и demo-состояние переживают пересоздание
+      # контейнера. Рыночные данные (свечи, каталог, панель) живут только в
+      # ClickHouse и в файлах больше не пишутся.
       - ./src/backend/data:/app/data
     depends_on:
       db:
         condition: service_healthy
-
-  frontend:
-    build:
-      context: ./src/frontend
-      dockerfile: Dockerfile
-    image: tinvest-frontend:local
-    env_file:
-      - ./src/frontend/.env
-    ports:
-      - "5173:80"
+      clickhouse:
+        condition: service_healthy
 
 volumes:
   pgdata:

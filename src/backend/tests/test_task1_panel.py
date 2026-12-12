@@ -15,6 +15,7 @@ from tinvest.research.panel import PanelFrame, equal_weight_market, load_panel
 from tinvest.research.universe import (
     CandidateEval,
     UniverseFrame,
+    read_universe,
     select_included,
     universe_path,
 )
@@ -109,7 +110,7 @@ def test_ann_vol_matches_std_formula(tmp_path: Path) -> None:
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=tmp_path / "figures",
-            universe_path=universe_path(tmp_path),
+            universe=read_universe(tmp_path),
         )
     )
     metrics = analysis.prepare(panel)
@@ -203,7 +204,7 @@ def test_prepare_empty_panel_raises(tmp_path: Path) -> None:
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=tmp_path / "figures",
-            universe_path=tmp_path / "data" / "processed" / "universe.parquet",
+            universe=UniverseFrame.blank(),
         )
     )
     with pytest.raises(ValueError, match="выборка пуста"):

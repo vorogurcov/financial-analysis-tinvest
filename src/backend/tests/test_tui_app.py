@@ -687,3 +687,31 @@ def test_ctrl_c_ladder_warns_then_exits(tmp_path) -> None:
             assert app._exit
 
     asyncio.run(scenario())
+
+
+def test_doctor_reports_an_unavailable_catalog(tmp_path) -> None:
+    """Without ClickHouse the catalog is "unavailable", not "no instruments"."""
+
+    async def scenario() -> None:
+        state = tmp_path / "state"
+        service = RunService(
+            FileRunStore(state / "runs"),
+            runners={"live": fast_runner, "demo": fast_runner},
+            root=tmp_path,
+            git_reader=lambda root: GitInfo("main", "abc", False),
+        )
+        # No injected ticker_options: the picker must ask ClickHouse, which the
+        # autouse fixture leaves unconfigured.
+        app = TinvestTui(service=service, token="token", demo=False, state_dir=state)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            await enter(pilot, app, "/doctor")
+            entry = app.chats.current.entries[-1]
+            assert entry.kind == "table"
+            rows = entry.data["rows"]
+            catalog_rows = [row for row in rows if row[0] == "каталог бумаг"]
+            assert catalog_rows
+            assert "недоступен" in catalog_rows[0][1]
+            assert app._tickers() == ()
+
+    asyncio.run(scenario())

@@ -69,7 +69,7 @@ def test_complete_commands_and_arguments() -> None:
     keys = complete_line("/params set ", experiments=experiments, experiment_id="volume")
     assert keys is not None
     assert any(item.value == "volume.horizon" for item in keys.items)
-    assert any(item.value == "sample.lookback_days" for item in keys.items)
+    assert any(item.value == "sample.min_bars" for item in keys.items)
 
     statuses = complete_line("/history --status ", experiments=experiments)
     assert statuses is not None
@@ -145,7 +145,7 @@ def test_parse_field_step_bounds_and_options() -> None:
 def test_split_key_forms() -> None:
     assert split_key("window", "correlation") == ("param", "window")
     assert split_key("correlation.window", "correlation") == ("param", "window")
-    assert split_key("sample.lookback_days", "correlation") == ("sample", "lookback_days")
+    assert split_key("sample.min_bars", "correlation") == ("sample", "min_bars")
     assert split_key("volume.horizon", "correlation") is None
     assert split_key("nope", "correlation") is None
 
@@ -326,11 +326,11 @@ def test_complete_portfolio_commands() -> None:
 def test_params_table_puts_the_portfolio_first() -> None:
     rows = params_table_rows(
         "volume",
-        {"lookback_days": 1095, "min_bars": 252, "return_jump": 0.5, "refresh": False},
+        {"min_bars": 252, "return_jump": 0.5, "refresh": False},
         {},
         portfolio="мой (2 тикеров)",
     )
     assert rows[0] == ["portfolio", "мой (2 тикеров)"]
     keys = [row[0] for row in rows]
     assert "max_names" not in keys
-    assert "sample.lookback_days" in keys
+    assert "sample.min_bars" in keys

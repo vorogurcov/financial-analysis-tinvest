@@ -21,3 +21,7 @@ class ClickHouseStoreError(ClickHouseError):
 
 class SampleNotFound(ClickHouseError):
     """An explicit sample_id is absent from sample_publications."""
+
+
+class CatalogNotFound(ClickHouseError):
+    """An explicit catalog_id is absent from universe_builds."""

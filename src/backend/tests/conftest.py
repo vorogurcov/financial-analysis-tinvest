@@ -10,6 +10,7 @@ their own dedicated ``TINVEST_TEST_DATABASE_URL`` and ClickHouse tests their
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -107,7 +108,7 @@ def make_bundle() -> Callable[..., object]:
 
         return SampleBundle(
             key=SampleKey(
-                lookback_days=0,
+                as_of=date(2024, 1, 1),
                 min_bars=0,
                 return_jump=0.5,
                 refresh=False,

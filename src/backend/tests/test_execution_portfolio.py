@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import date, datetime, timezone
+import threading
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from tinvest.execution import runner as runner_module
-from tinvest.execution import sample as sample_module
 from tinvest.execution.sample import SampleBundle, SampleCache, SampleKey
 from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS, portfolio_from_sample
 from tinvest.research.panel import MarketFrame, PanelFrame, equal_weight_market
@@ -98,7 +96,7 @@ def _bundle(
     ]
     return SampleBundle(
         key=SampleKey(
-            lookback_days=0,
+            as_of=date(2024, 1, 1),
             min_bars=0,
             return_jump=0.5,
             refresh=False,
@@ -215,84 +213,164 @@ def test_empty_panel_fails_with_the_portfolio_name(monkeypatch) -> None:
 # cache
 
 
-def _install_builders(monkeypatch, panel: PanelFrame | None = None) -> dict[str, object]:
-    state: dict[str, object] = {"builds": 0, "loaded_universes": []}
-    sample_panel = panel or _panel(("AAA", "BBB"))
-    catalog = _universe([_card("AAA", included=True), _card("BBB", included=True)])
+class FakeMarketService:
+    """Stand-in for ``MarketService`` behind the cache's DI seam."""
 
-    def fake_build(token, config, *, root=None):
-        del token, config, root
-        state["builds"] = int(state["builds"]) + 1
-        return catalog
+    def __init__(self, bundle: SampleBundle | None = None) -> None:
+        self.bundle = bundle or _bundle()
+        self.builds = 0
+        self.keys: list[SampleKey] = []
+        self.returned: list[SampleBundle] = []
 
-    def fake_load(root, *, return_jump=0.5, universe=None):
-        del root, return_jump
-        state["loaded_universes"].append(universe)  # type: ignore[union-attr]
-        return sample_panel
+    def build_sample(self, token: str, key: SampleKey) -> SampleBundle:
+        del token
+        self.builds += 1
+        self.keys.append(key)
+        bundle = SampleBundle(
+            key=key,
+            universe=self.bundle.universe,
+            panel=self.bundle.panel,
+            market=self.bundle.market,
+        )
+        self.returned.append(bundle)
+        return bundle
 
-    monkeypatch.setattr(sample_module, "build_universe", fake_build)
-    monkeypatch.setattr(sample_module, "load_panel", fake_load)
-    monkeypatch.setattr(sample_module, "equal_weight_market", lambda frame: MarketFrame.blank())
-    return state
+
+def _install_service(
+    bundle: SampleBundle | None = None,
+) -> tuple[FakeMarketService, SampleCache]:
+    service = FakeMarketService(bundle)
+    return service, SampleCache(service=service)
 
 
-def _key(index: int, *, refresh: bool = False) -> SampleKey:
+def _key(
+    index: int,
+    *,
+    refresh: bool = False,
+    as_of: date = date(2024, 1, 1),
+    min_bars: int = 10,
+) -> SampleKey:
     return SampleKey(
-        lookback_days=100 + index,
-        min_bars=10,
+        as_of=as_of,
+        min_bars=min_bars,
         return_jump=0.5,
         refresh=refresh,
         tickers=(f"T{index}",),
     )
 
 
-def test_cache_reuses_an_identical_key(monkeypatch) -> None:
-    state = _install_builders(monkeypatch)
-    cache = SampleCache()
+def test_cache_reuses_an_identical_key() -> None:
+    service, cache = _install_service()
     first = cache.get_or_build("token", _key(0))
     second = cache.get_or_build("token", _key(0))
     assert first is second
-    assert state["builds"] == 1
+    assert service.builds == 1
 
 
-def test_cache_keeps_two_portfolios_apart(monkeypatch) -> None:
-    state = _install_builders(monkeypatch)
-    cache = SampleCache()
+def test_cache_keeps_two_portfolios_apart() -> None:
+    service, cache = _install_service()
     cache.get_or_build("token", _key(0))
     cache.get_or_build("token", _key(1))
-    assert state["builds"] == 2
+    assert service.builds == 2
 
 
-def test_cache_evicts_the_oldest_of_three(monkeypatch) -> None:
-    state = _install_builders(monkeypatch)
-    cache = SampleCache()
+def test_cache_evicts_the_oldest_of_three() -> None:
+    service, cache = _install_service()
     for index in range(3):
         cache.get_or_build("token", _key(index))
     # The first key is still in the LRU.
     cache.get_or_build("token", _key(0))
-    assert state["builds"] == 3
+    assert service.builds == 3
     cache.get_or_build("token", _key(3))
     cache.get_or_build("token", _key(1))  # evicted by key 3
-    assert state["builds"] == 5
+    assert service.builds == 5
 
 
-def test_refresh_always_rebuilds(monkeypatch) -> None:
-    state = _install_builders(monkeypatch)
-    cache = SampleCache()
+def test_refresh_always_rebuilds() -> None:
+    service, cache = _install_service()
     cache.get_or_build("token", _key(0))
-    cache.get_or_build("token", _key(0, refresh=True))
-    assert state["builds"] == 2
-    # The refreshed bundle is cached under refresh=False.
+    refreshed = cache.get_or_build("token", _key(0, refresh=True))
+    assert service.builds == 2
+    # The refreshed bundle is cached under refresh=False and never claims to be
+    # a refresh.
+    assert refreshed.key.refresh is False
     cache.get_or_build("token", _key(0))
-    assert state["builds"] == 2
+    assert service.builds == 2
 
 
-def test_panel_is_built_from_the_freshly_built_catalog(monkeypatch) -> None:
-    state = _install_builders(monkeypatch)
-    cache = SampleCache()
-    bundle = cache.get_or_build("token", _key(0))
-    loaded = state["loaded_universes"]
-    assert loaded and loaded[0] is bundle.universe
+def test_daily_rollover_is_a_cache_miss() -> None:
+    service, cache = _install_service()
+    cache.get_or_build("token", _key(0, as_of=date(2024, 1, 1)))
+    cache.get_or_build("token", _key(0, as_of=date(2024, 1, 2)))
+    assert service.builds == 2
+    # The same day is still a hit.
+    cache.get_or_build("token", _key(0, as_of=date(2024, 1, 2)))
+    assert service.builds == 2
+
+
+def test_a_changed_min_bars_rebuilds() -> None:
+    service, cache = _install_service()
+    cache.get_or_build("token", _key(0, min_bars=252))
+    cache.get_or_build("token", _key(0, min_bars=100))
+    assert service.builds == 2
+
+
+def test_the_bundle_comes_from_the_service() -> None:
+    bundle = _bundle(panel_tickers=("AAA", "BBB"))
+    service, cache = _install_service(bundle)
+    built = cache.get_or_build("token", _key(0))
+    assert built in service.returned
+    assert built.universe is bundle.universe
+    assert built.panel is bundle.panel
+
+
+class BlockingService(FakeMarketService):
+    """Block the ``SLOW`` ticker until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def build_sample(self, token: str, key: SampleKey) -> SampleBundle:
+        if key.tickers == ("SLOW",):
+            self.entered.set()
+            assert self.release.wait(timeout=5.0)
+        return super().build_sample(token, key)
+
+
+def test_builds_run_outside_the_cache_lock() -> None:
+    service = BlockingService()
+    cache = SampleCache(service=service)
+    slow = SampleKey(
+        as_of=date(2024, 1, 1),
+        min_bars=10,
+        return_jump=0.5,
+        refresh=False,
+        tickers=("SLOW",),
+    )
+    errors: list[BaseException] = []
+
+    def run_slow() -> None:
+        try:
+            cache.get_or_build("token", slow)
+        except BaseException as exc:  # noqa: BLE001 — surfaced in the assertion
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_slow)
+    worker.start()
+    assert service.entered.wait(timeout=5.0)
+    try:
+        # A different key must not wait for the in-flight build.
+        fast = cache.get_or_build("token", _key(1))
+        assert fast.key.tickers == ("T1",)
+        # Only the fast build has completed; the slow one is still in flight.
+        assert service.builds == 1
+    finally:
+        service.release.set()
+        worker.join(timeout=5.0)
+    assert errors == []
+    assert service.builds == 2
 
 
 # ----------------------------------------------------------------------
@@ -305,7 +383,7 @@ def test_distribution_reads_the_sample_catalog_not_the_file(monkeypatch) -> None
     class FakeDistribution:
         def __init__(self, config) -> None:
             seen["config"] = config
-            seen["tickers"] = sorted(pd.read_parquet(config.universe_path)["ticker"])
+            seen["tickers"] = sorted(pd.DataFrame(config.universe)["ticker"])
 
         def prepare(self, panel, market=None):
             return panel
@@ -330,7 +408,6 @@ def test_distribution_reads_the_sample_catalog_not_the_file(monkeypatch) -> None
     result = runner_module._run_distribution(bundle=bundle, params={})
     assert seen["tickers"] == ["AAA", "BBB"]
     config = seen["config"]
-    # The catalog was a private temporary file, cleaned up with the run.
-    assert isinstance(config.universe_path, Path)
-    assert not config.universe_path.exists()
+    # The catalog is handed over in memory: no temporary parquet exists any more.
+    assert config.universe is bundle.universe
     assert result["summary"] == {"n_tickers": 2}

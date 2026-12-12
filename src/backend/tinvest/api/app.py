@@ -12,8 +12,9 @@ from pydantic import BaseModel, Field
 
 from tinvest.catalog import get_experiment, list_experiments
 from tinvest.api.runs import run_manager
+from tinvest.clickhouse.catalog import included_tickers
+from tinvest.clickhouse.errors import ClickHouseError
 from tinvest.common.paths import project_root
-from tinvest.research.universe import included_tickers
 from tinvest.runs.service import RunService
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,16 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
 
     @app.get("/api/tickers")
     def tickers() -> list[dict[str, str]]:
-        return included_tickers(project_root())
+        # The catalog lives in ClickHouse. An unavailable store is a 503 with a
+        # text, never ``[]``: an empty list would disguise a misconfiguration
+        # as "no instruments".
+        try:
+            return included_tickers()
+        except ClickHouseError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Каталог бумаг недоступен: {exc}",
+            ) from exc
 
     @app.post("/api/runs")
     def start_run(body: RunRequest) -> dict[str, str]:

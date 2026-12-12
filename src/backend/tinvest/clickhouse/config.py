@@ -1,4 +1,9 @@
-"""Environment configuration for the optional ClickHouse analytics store.
+"""Environment configuration for the ClickHouse market-data store.
+
+ClickHouse is the single source of truth for market data in the live path, so
+"disabled" no longer means "publish is a no-op": a live build fails with a
+readable message and ``/api/tickers`` answers ``503``. Demo runs and unit tests
+keep working without a server, which is why the settings are still read lazily.
 
 The contract mirrors :mod:`tinvest.db.config`: variables are read on every call,
 so a test or a CLI can change them after import, and ``src/backend/.env`` is
@@ -8,7 +13,8 @@ connects to a server and never imports the driver.
 Variables (all optional):
 
 ``TINVEST_CLICKHOUSE_HOST``
-    Empty or missing disables the store: publication becomes a no-op.
+    Empty or missing disables the store: the live path refuses to run and the
+    API reports the catalog as unavailable (``503``), never as an empty list.
 ``TINVEST_CLICKHOUSE_PORT``
     HTTP interface port, ``8123`` by default.
 ``TINVEST_CLICKHOUSE_USER`` / ``TINVEST_CLICKHOUSE_PASSWORD``
@@ -18,7 +24,10 @@ Variables (all optional):
 ``TINVEST_CLICKHOUSE_SECURE``
     ``1`` switches the client to HTTPS.
 ``TINVEST_CLICKHOUSE_REQUIRED``
-    ``1`` makes a publication failure fail the run instead of being logged.
+    **Legacy, ignored.** It used to turn a publication failure into a run
+    error. ClickHouse is now the only source of truth for market data, so an
+    error is fatal by definition and the flag is parsed only to keep old
+    ``.env`` files valid.
 ``TINVEST_CLICKHOUSE_CONNECT_TIMEOUT`` / ``TINVEST_CLICKHOUSE_READ_TIMEOUT``
     Seconds, ``5`` and ``30`` by default.
 """

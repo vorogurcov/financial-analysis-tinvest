@@ -39,8 +39,7 @@ from tinvest.clickhouse.identity import (
 from tinvest.clickhouse.migrate import ensure_schema
 from tinvest.clickhouse.reader import is_published
 from tinvest.common.cancel import RunCancelled, check_cancel
-from tinvest.execution.runner import sample_meta
-from tinvest.execution.sample import SampleBundle
+from tinvest.execution.model import SampleBundle, sample_meta
 
 logger = logging.getLogger(__name__)
 

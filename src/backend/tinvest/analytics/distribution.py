@@ -85,15 +85,20 @@ class VolRegressionFrame(TypedFrame):
 
 @dataclass(frozen=True)
 class DistributionConfig:
-    """Paths for figures and the universe catalog."""
+    """Where to write figures and the catalog of *this* sample.
+
+    ``universe`` is required and in memory: the analysis must use the catalog of
+    the sample it is given, never whichever market file was written last. The
+    working path therefore reads no ``data/processed`` file at all.
+    """
 
     figures_dir: Path
-    universe_path: Path | None = None
+    universe: UniverseFrame
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "figures_dir", Path(self.figures_dir))
-        if self.universe_path is not None:
-            object.__setattr__(self, "universe_path", Path(self.universe_path))
+        if not isinstance(self.universe, UniverseFrame):
+            raise TypeError("DistributionConfig.universe must be a UniverseFrame")
 
 
 @dataclass(frozen=True)
@@ -156,11 +161,8 @@ class ReturnDistribution(Analysis[DistributionTables]):
     def prepare(self, panel: PanelFrame) -> InstrumentMetricsFrame:  # type: ignore[override]
         if panel.empty:
             raise ValueError("выборка пуста")
-        if self.config.universe_path is None:
-            raise ValueError("DistributionConfig.universe_path is required")
 
-        universe = _read_universe_file(self.config.universe_path)
-        metrics = _compute_metrics(panel, universe)
+        metrics = _compute_metrics(panel, self.config.universe)
         self._panel = panel
         self._working = metrics
         self._metrics = metrics
@@ -216,29 +218,6 @@ class ReturnDistribution(Analysis[DistributionTables]):
         _plot_vol_by_sector(self._metrics, figures_dir / "task1_vol_by_sector.png")
         _plot_vol_vs_size(self._metrics, figures_dir / "task1_vol_vs_size.png")
         return hist_fig
-
-
-def _read_universe_file(path: Path) -> UniverseFrame:
-    frame = pd.read_parquet(path)
-    frame["ipo_date"] = pd.to_datetime(frame["ipo_date"], utc=True)
-    frame["lot"] = frame["lot"].astype("int64")
-    frame["issue_size"] = frame["issue_size"].astype("int64")
-    frame["nominal"] = frame["nominal"].astype("float64")
-    for flag in ("div_yield_flag", "liquidity_flag", "short_enabled_flag", "included"):
-        frame[flag] = frame[flag].astype(bool)
-    for column in (
-        "ticker",
-        "figi",
-        "name",
-        "class_code",
-        "currency",
-        "country_of_risk",
-        "sector",
-        "share_type",
-        "exclude_reason",
-    ):
-        frame[column] = frame[column].astype(str)
-    return UniverseFrame.build(frame)
 
 
 def _compute_metrics(panel: PanelFrame, universe: UniverseFrame) -> InstrumentMetricsFrame:

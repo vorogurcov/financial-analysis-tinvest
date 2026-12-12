@@ -104,6 +104,17 @@ logger = logging.getLogger(__name__)
 DEFAULT_EXPERIMENT = "distribution"
 
 
+def _load_ticker_options() -> list[dict[str, str]]:
+    """Included tickers from ClickHouse, the only catalog source.
+
+    Imported lazily so a demo TUI starts without the ClickHouse layer, and so a
+    missing driver cannot break the app at import time.
+    """
+    from tinvest.clickhouse.catalog import included_tickers
+
+    return included_tickers()
+
+
 class _LogHandler(logging.Handler):
     """Mirror ``tinvest`` log records into the in-app log buffer."""
 
@@ -208,6 +219,9 @@ class TinvestTui(App[None]):
             logger.warning("Could not ensure the default portfolio", exc_info=True)
         self.initial_chat_id = chat_id
         self._ticker_options = ticker_options
+        # Why the catalog could not be loaded, so ``/doctor`` can say
+        # "недоступен" instead of pretending there are no instruments.
+        self._ticker_catalog_error: str | None = None
         self.run_controller = RunController(
             service,
             on_update=self._on_run_update,
@@ -1807,10 +1821,15 @@ class TinvestTui(App[None]):
         except importlib.metadata.PackageNotFoundError:
             checks.append(["Textual", "не установлен"])
         try:
-            from tinvest.research.universe import universe_path
-
-            check_path = universe_path(project_root())
-            checks.append(["каталог бумаг", f"{check_path} ({'есть' if check_path.is_file() else 'нет'})"])
+            options = self._tickers()
+            if self._ticker_catalog_error is not None:
+                checks.append(
+                    ["каталог бумаг", f"недоступен: {self._ticker_catalog_error}"]
+                )
+            else:
+                checks.append(
+                    ["каталог бумаг", f"ClickHouse: {len(options)} включённых тикеров"]
+                )
         except Exception as exc:  # noqa: BLE001 — doctor reports, never fails
             checks.append(["каталог бумаг", f"ошибка: {exc}"])
         checks.append(["легенда графиков", "ASCII" if is_ascii() else "Unicode"])
@@ -1831,12 +1850,14 @@ class TinvestTui(App[None]):
     def _tickers(self) -> tuple[tuple[str, str], ...]:
         if self._ticker_options is None:
             try:
-                from tinvest.research.universe import included_tickers
-
-                self._ticker_options = included_tickers(project_root())
+                self._ticker_options = _load_ticker_options()
+                self._ticker_catalog_error = None
             except Exception as exc:  # noqa: BLE001 — the picker is optional
-                logger.info("Ticker catalog unavailable: %s", exc)
-                self._ticker_options = []
+                # Do not cache an empty list: the catalog may come back, and an
+                # empty picker would lie about a broken store.
+                self._ticker_catalog_error = str(exc) or exc.__class__.__name__
+                logger.warning("Ticker catalog unavailable: %s", exc)
+                return ()
         return tuple(
             (str(item.get("ticker")), str(item.get("name") or "")) for item in self._ticker_options
         )

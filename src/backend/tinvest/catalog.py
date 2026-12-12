@@ -33,7 +33,8 @@ class FieldSpec:
 
 
 SAMPLE_FIELDS: tuple[FieldSpec, ...] = (
-    FieldSpec("lookback_days", "Глубина истории, дни", "integer", 1095, min=30, max=5000),
+    # The collection window is a constant of the collector (MARKET_HISTORY_DAYS),
+    # so it is not a form field: a knob that changes nothing would lie.
     FieldSpec("min_bars", "Минимум баров", "integer", 252, min=2, max=5000),
     FieldSpec("return_jump", "Порог скачка доходности", "number", 0.5, min=0.01, max=5.0, step=0.01),
     FieldSpec("refresh", "Обновить свечи с API", "boolean", False),
