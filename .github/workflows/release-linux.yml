@@ -2,18 +2,18 @@ name: release-linux
 
 # Builds the portable, user-mode tinvest distribution for Linux x86_64.
 #
-#   push to main            -> build, smoke-test, refresh the rolling `latest`
+#   push to master          -> build, smoke-test, refresh the rolling `latest`
 #                              prerelease
 #   workflow_dispatch        -> the same; `refresh_seed` rebuilds the seed from
 #                              the T-Bank API, `publish` forces a release
 #
-# Distribute only main: develop is not a distribution branch. A v* tag is not a
-# trigger; when the checkout is a tag it only supplies the version number
+# Distribute only master: develop is not a distribution branch. A v* tag is not
+# a trigger; when the checkout is a tag it only supplies the version number
 # (the version always comes from src/backend/pyproject.toml, see below).
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
     inputs:
       refresh_seed:

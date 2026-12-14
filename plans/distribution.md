@@ -27,7 +27,7 @@
 | `uv sync --offline --find-links` | готовый `.venv` в архиве + fixup + офлайн-bootstrap как fallback | резолвер офлайн ненадёжен, см. §4 |
 | `uv_build` и `t-tech-investments` в wheelhouse обязательны | `uv_build` не нужен; `t-tech-investments` нужен | проект не устанавливается как пакет, запуск через `python -m` |
 | `tinvestctl backup/restore`, `pg_dump -Fc` | **удалено из scope** | бэкап не нужен |
-| distro на каждый push в develop | только `push: main` (+ `workflow_dispatch`) | develop не дистрибутивим |
+| distro на каждый push в develop | только `push: master` (+ `workflow_dispatch`) | develop не дистрибутивим |
 | порты 8000/8123/9000/5432 | 18000/18123/19000/15432 | на дев-машине эти порты заняты docker compose |
 
 ---
@@ -352,7 +352,7 @@ uninstall тривиален — это часть аргумента за user-
 
 ## 10. CI (`.github/workflows/release-linux.yml`)
 
-Триггеры: `push: branches: [main]`, `workflow_dispatch` (`refresh_seed`, `publish`). Тег `v*` — только
+Триггеры: `push: branches: [master]`, `workflow_dispatch` (`refresh_seed`, `publish`). Тег `v*` — только
 источник номера версии для нумерованных релизов, не отдельный триггер. Develop не собираем.
 
 Jobs:
@@ -360,7 +360,7 @@ Jobs:
 2. `seed` — при `refresh_seed && secrets.TINVEST_TOKEN`: CH service-container 25.8, `uv sync`, `python -m tinvest.research` (RUN_STORE=file), экспорт Native; иначе — `packaging/portable/seed` из репо.
 3. `package` — дерево, `manifest.json`, `SHA256SUMS`, tar (см. ниже), artifact.
 4. `smoke` — матрица **контейнеров без systemd** (теперь можно): `ubuntu:22.04`, `debian:11` (glibc 2.31), `debian:10` (glibc 2.28 — пол), `almalinux:8`. В каждом: создать непривилегированного пользователя, `unshare -n ./install.sh --non-interactive`, `tinvest doctor`, `/api/tickers` = 15 через `tinvest api` (или python-хелпер), повторный `install.sh` (идемпотентность), `./uninstall.sh --purge --yes`, `tinvest --help`.
-5. `release` — при `push: main` (или `publish`): обновить rolling `latest`-pre-release, ассет `tinvest-linux-x86_64-<sha7>.tar.gz` + `.sha256` + `manifest.json`.
+5. `release` — при `push: master` (или `publish`): обновить rolling `latest`-pre-release, ассет `tinvest-linux-x86_64-<sha7>.tar.gz` + `.sha256` + `manifest.json`.
 
 Обязательные smoke-проверки сверх матрицы:
 - **релокация venv**: распаковать в `/tmp/a`, установить, распаковать в `/tmp/b`, установить и запустить — оба работают;
@@ -429,7 +429,7 @@ Jobs:
 | 3 | Готовый `.venv` в архиве + fixup + проверка + bootstrap-fallback | установка из архива проходит в `debian:10` без сети |
 | 4 | `make_seed.py` + закоммиченный seed + манифест + импорт/верификация | сид импортируется в пустой CH, counts сходятся, повтор — skip |
 | 5 | Лаунчер `tinvest` целиком (start/stop/status/doctor/token/reseed/logs/api/ch/psql) | «распаковал → `./install.sh` → `tinvest`» на чистой Ubuntu-VM |
-| 6 | `package`+`smoke`+`release` (main), матрица, sha256, README_INSTALL | push в main публикует рабочий rolling-релиз |
+| 6 | `package`+`smoke`+`release` (master), матрица, sha256, README_INSTALL | push в master публикует рабочий rolling-релиз |
 | 7 | README_INSTALL, troubleshooting, shellcheck/bats | документация покрывает §11 |
 
 Ссылки-якоря для проверки фактов (всё проверено по коду):
