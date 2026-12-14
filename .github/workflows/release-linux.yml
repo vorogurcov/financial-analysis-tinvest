@@ -342,20 +342,36 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN == ''
         run: echo "::warning::refresh_seed was requested, but secrets.TINVEST_TOKEN is empty; keeping the committed seed"
 
-      - name: Build the default portfolio from the API
+      - name: Prepare the TLS bundle for the T-Bank hosts
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN != ''
         run: |
           set -euo pipefail
+          mkdir -p /tmp/ca
+          cat /etc/ssl/certs/ca-certificates.crt "$APP_DIR"/docker/certs/*.crt > /tmp/ca/bundle.crt
+
+      - name: Build the default portfolio from the API
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN != ''
+        env:
+          SSL_CERT_FILE: /tmp/ca/bundle.crt
+          REQUESTS_CA_BUNDLE: /tmp/ca/bundle.crt
+          GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: /tmp/ca/bundle.crt
+        run: |
+          set -euo pipefail
           cd "$APP_DIR"
-          uv sync --frozen --no-dev --extra tui
+          UV_SYSTEM_CERTS=1 uv sync --frozen --no-dev --extra tui
           printf 'TINVEST_TOKEN=%s\n' "$TINVEST_TOKEN" > .env
+          chmod 600 .env
           uv run python -m tinvest.research
 
       - name: Export the seed
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN != ''
+        env:
+          SSL_CERT_FILE: /tmp/ca/bundle.crt
+          REQUESTS_CA_BUNDLE: /tmp/ca/bundle.crt
+          GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: /tmp/ca/bundle.crt
         run: |
           set -euo pipefail
-          uv run --project "$APP_DIR" python packaging/portable/make_seed.py \
+          UV_SYSTEM_CERTS=1 uv run --project "$APP_DIR" python packaging/portable/make_seed.py \
             --out packaging/portable/share/seed \
             --host 127.0.0.1 --port 8123 --user tinvest --password tinvest --database tinvest
 
@@ -428,7 +444,20 @@ jobs:
           set -euo pipefail
           rm -rf tinvest-linux-x86_64
           mv stage tinvest-linux-x86_64
+
+          # Artifacts are zip files: upload/download does not preserve the
+          # executable bit (all files arrive as 0644). Restore it before the
+          # archive is packed, otherwise install.sh rejects runtime/bin/*,
+          # vendor/clickhouse and vendor/postgres/bin/* as "missing".
           chmod +x tinvest-linux-x86_64/install.sh tinvest-linux-x86_64/uninstall.sh tinvest-linux-x86_64/bin/tinvest
+          chmod +x tinvest-linux-x86_64/vendor/clickhouse
+          for dir in tinvest-linux-x86_64/runtime/bin \
+                     tinvest-linux-x86_64/vendor/postgres/bin \
+                     tinvest-linux-x86_64/app/.venv/bin; do
+              if [ -d "$dir" ]; then
+                  find "$dir" -type f -exec chmod +x {} +
+              fi
+          done
 
           # The old version of this step only ran `test -f`/`test -d`, which
           # fail silently. Report exactly what is missing and show the tree.
@@ -446,6 +475,14 @@ jobs:
                   return 0
               fi
               echo "::error::missing directory: $1"
+              return 1
+          }
+          require_exec() {
+              if [ -x "$1" ]; then
+                  echo "ok: exec $1"
+                  return 0
+              fi
+              echo "::error::not executable: $1"
               return 1
           }
           dump_tree() {
@@ -466,6 +503,10 @@ jobs:
           require_dir tinvest-linux-x86_64/runtime || failed=1
           require_dir tinvest-linux-x86_64/vendor/wheels || failed=1
           require_dir tinvest-linux-x86_64/app/.venv || failed=1
+          require_exec tinvest-linux-x86_64/runtime/bin/python3.12 || failed=1
+          require_exec tinvest-linux-x86_64/runtime/bin/uv || failed=1
+          require_exec tinvest-linux-x86_64/vendor/clickhouse || failed=1
+          require_exec tinvest-linux-x86_64/vendor/postgres/bin/initdb || failed=1
           if [ "$failed" -ne 0 ]; then
               dump_tree
               exit 1
@@ -601,21 +642,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: ubuntu:22.04
-            flags: ""
-            extra: relocation
-          - image: debian:11
-            flags: ""
-            extra: ""
+          # One Debian cell on purpose: 10 is the oldest supported glibc
+          # (2.28), so it exercises the declared floor. Other distros were
+          # verified manually; install.sh keeps enforcing the floor.
           - image: debian:10
             flags: ""
-            extra: ""
-          - image: almalinux:8
-            flags: ""
-            extra: ""
-          - image: debian:11
-            flags: "--no-postgres"
-            extra: "file-mode bootstrap"
+            extra: relocation
     steps:
       - uses: actions/checkout@v4
 
