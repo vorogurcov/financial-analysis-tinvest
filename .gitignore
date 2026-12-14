@@ -70,3 +70,6 @@ desktop.ini
 # The portable installer's shell library is source, not build output
 !packaging/portable/lib/
 !packaging/portable/lib/**
+
+# Materials for presentation
+materials
