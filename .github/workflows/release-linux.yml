@@ -1,0 +1,621 @@
+name: release-linux
+
+# Builds the portable, user-mode tinvest distribution for Linux x86_64.
+#
+#   push to main            -> build, smoke-test, refresh the rolling `latest`
+#                              prerelease
+#   workflow_dispatch        -> the same; `refresh_seed` rebuilds the seed from
+#                              the T-Bank API, `publish` forces a release
+#
+# Distribute only main: develop is not a distribution branch. A v* tag is not a
+# trigger; when the checkout is a tag it only supplies the version number
+# (the version always comes from src/backend/pyproject.toml, see below).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      refresh_seed:
+        description: Rebuild the committed seed from a live T-Bank API run
+        type: boolean
+        default: false
+      publish:
+        description: Publish the rolling latest prerelease even from a dispatch
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_DIR: src/backend
+  PKG_DIR: packaging/portable
+  # Pins: bump together with src/backend/Dockerfile, docker-compose.yml and the
+  # seed's clickhouse_version.
+  PBS_RELEASE: "20261211"
+  PYTHON_VERSION: "3.12.16"
+  PBS_SHA256: "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7"
+  UV_VERSION: "0.13.9"
+  UV_SHA256: "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
+  CLICKHOUSE_VERSION: "25.8.33.6"
+  CLICKHOUSE_SHA256: "130c1492d20d69a944ccf3be3111fc6b27155923188d4475deff432124599761"
+  PG_VERSION: "16.16"
+  PG_SHA256: "9d5cd8633043b75740d5d59749c6b7365e6aeb53c47098b1a5e80bb18f87881a"
+  TBANK_INDEX: "https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple"
+  PYPI_INDEX: "https://pypi.org/simple"
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Fast static checks, independent of the expensive build.
+  # -------------------------------------------------------------------------
+  lint:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash syntax
+        run: |
+          set -euo pipefail
+          bash -n packaging/portable/install.sh
+          bash -n packaging/portable/uninstall.sh
+          bash -n packaging/portable/bin/tinvest
+          bash -n packaging/portable/lib/common.sh
+          bash -n packaging/portable/lib/seed.sh
+          bash -n packaging/portable/tests/smoke-container.sh
+      - name: shellcheck and bats
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y shellcheck bats
+          shellcheck -x packaging/portable/install.sh packaging/portable/uninstall.sh \
+            packaging/portable/bin/tinvest packaging/portable/lib/common.sh \
+            packaging/portable/lib/seed.sh packaging/portable/tests/smoke-container.sh
+          bats packaging/portable/tests
+      - name: python syntax
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q packaging/portable/make_seed.py
+      - name: workflow sanity
+        run: |
+          set -euo pipefail
+          python3 -c "import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/release-linux.yml').read_text())"
+        continue-on-error: true
+
+  # -------------------------------------------------------------------------
+  # runtime/ + vendor/ + app/.venv: everything that is not application source.
+  # -------------------------------------------------------------------------
+  vendor:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the PostgreSQL build
+        id: pg-cache
+        uses: actions/cache@v4
+        with:
+          path: stage/vendor/postgres
+          key: postgres-${{ env.PG_VERSION }}-source-almalinux8-v1
+
+      - name: Build PostgreSQL from source (glibc 2.28 floor, no TLS, no zlib)
+        if: steps.pg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p stage/vendor
+          docker run --rm \
+            -v "$PWD/stage:/stage" \
+            -e PG_VERSION="$PG_VERSION" \
+            -e PG_SHA256="$PG_SHA256" \
+            almalinux:8 \
+            bash -euxo pipefail -c '
+              dnf -y install gcc make bzip2 tar curl
+              cd /tmp
+              curl -fsSLO "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.bz2"
+              echo "${PG_SHA256}  postgresql-${PG_VERSION}.tar.bz2" | sha256sum -c -
+              tar xjf "postgresql-${PG_VERSION}.tar.bz2"
+              cd "postgresql-${PG_VERSION}"
+              ./configure --prefix=/stage/vendor/postgres \
+                --without-icu --without-readline --without-zlib --without-lz4 --without-zstd \
+                --without-openssl --without-libxml --without-libxslt --disable-nls
+              make -j"$(nproc)"
+              make install
+              for binary in /stage/vendor/postgres/bin/*; do
+                strip "$binary" 2>/dev/null || true
+              done
+            '
+          sudo chown -R "$(id -u):$(id -g)" stage/vendor/postgres
+          test -x stage/vendor/postgres/bin/initdb
+          test -d stage/vendor/postgres/share
+
+      - name: Download the pinned CPython runtime
+        run: |
+          set -euo pipefail
+          mkdir -p stage/runtime
+          mkdir -p /tmp/pbs
+          cd /tmp/pbs
+          url="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_RELEASE}/cpython-${PYTHON_VERSION}%2B${PBS_RELEASE}-x86_64-unknown-linux-gnu-install_only.tar.gz"
+          curl -fsSL -o cpython.tar.gz "$url"
+          echo "${PBS_SHA256}  cpython.tar.gz" | sha256sum -c -
+          tar -xzf cpython.tar.gz -C "$GITHUB_WORKSPACE/stage/runtime" --strip-components=1
+          "$GITHUB_WORKSPACE/stage/runtime/bin/python3.12" -V
+
+      - name: Download uv
+        run: |
+          set -euo pipefail
+          mkdir -p stage/runtime/bin
+          mkdir -p /tmp/uvpkg
+          cd /tmp/uvpkg
+          curl -fsSL -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${UV_SHA256}  uv.tar.gz" | sha256sum -c -
+          tar -xzf uv.tar.gz -C "$GITHUB_WORKSPACE/stage/runtime/bin" \
+            --strip-components=1 uv-x86_64-unknown-linux-gnu/uv
+          "$GITHUB_WORKSPACE/stage/runtime/bin/uv" --version
+
+      - name: Download the ClickHouse static binary
+        run: |
+          set -euo pipefail
+          mkdir -p stage/vendor
+          mkdir -p /tmp/chpkg
+          cd /tmp/chpkg
+          curl -fsSL -o clickhouse.tgz \
+            "https://packages.clickhouse.com/tgz/lts/clickhouse-common-static-${CLICKHOUSE_VERSION}-amd64.tgz"
+          echo "${CLICKHOUSE_SHA256}  clickhouse.tgz" | sha256sum -c -
+          tar -xzf clickhouse.tgz -C "$GITHUB_WORKSPACE/stage/vendor" --strip-components=3 \
+            "clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse"
+          chmod 0755 "$GITHUB_WORKSPACE/stage/vendor/clickhouse"
+          actual=$("$GITHUB_WORKSPACE/stage/vendor/clickhouse" local --query "SELECT version()")
+          echo "clickhouse $actual"
+          [ "$actual" = "$CLICKHOUSE_VERSION" ]
+
+      - name: libgomp for OpenMP wheels
+        run: |
+          set -euo pipefail
+          mkdir -p stage/vendor/lib /tmp/gomp
+          cd /tmp/gomp
+          apt-get download libgomp1
+          dpkg-deb -x libgomp1_*.deb extracted
+          cp -a extracted/usr/lib/x86_64-linux-gnu/libgomp.so.1* "$GITHUB_WORKSPACE/stage/vendor/lib/"
+          ls -l "$GITHUB_WORKSPACE/stage/vendor/lib"
+
+      - name: Copy the packaging skeleton and certificates
+        run: |
+          set -euo pipefail
+          cp -a "$PKG_DIR/." stage/
+          rm -rf stage/tests stage/make_seed.py
+          mkdir -p stage/vendor/certs
+          cp "$APP_DIR"/docker/certs/*.crt stage/vendor/certs/
+          chmod +x stage/install.sh stage/uninstall.sh stage/bin/tinvest
+
+      - name: Export the hash-locked requirements
+        run: |
+          set -euo pipefail
+          mkdir -p stage/share
+          (
+            cd "$APP_DIR"
+            "$GITHUB_WORKSPACE/stage/runtime/bin/uv" export \
+              --frozen --no-dev --extra tui --no-emit-project \
+              --format requirements-txt \
+              --output-file "$GITHUB_WORKSPACE/stage/share/requirements.txt"
+          )
+          grep -q '^t-tech-investments==' stage/share/requirements.txt
+          grep -q '^textual==' stage/share/requirements.txt
+          grep -q '^uv-build' stage/share/requirements.txt && { echo "uv_build must not be required"; exit 1; } || true
+
+      - name: Restore the wheelhouse
+        id: wheels-cache
+        uses: actions/cache@v4
+        with:
+          path: stage/vendor/wheels
+          key: wheels-${{ hashFiles('src/backend/uv.lock') }}-cp312-manylinux_2_28-v1
+
+      - uses: actions/setup-python@v5
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Download wheels (cp312 / manylinux, offline-installable)
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p stage/vendor/wheels /tmp/ca
+          cat "/etc/ssl/certs/ca-certificates.crt" "$APP_DIR"/docker/certs/*.crt > /tmp/ca/bundle.crt
+          python -m pip install --upgrade "pip>=24"
+          python -m pip download \
+            --only-binary=:all: --no-deps \
+            --platform manylinux_2_28_x86_64 \
+            --platform manylinux_2_17_x86_64 \
+            --platform manylinux2014_x86_64 \
+            --python-version 3.12 --implementation cp \
+            --abi cp312 --abi abi3 --abi none \
+            --cert /tmp/ca/bundle.crt \
+            --index-url "$PYPI_INDEX" \
+            --extra-index-url "$TBANK_INDEX" \
+            --dest stage/vendor/wheels \
+            --requirement stage/share/requirements.txt
+          ls stage/vendor/wheels | wc -l
+          ls stage/vendor/wheels | grep -qi '^t_tech_investments-'
+          ls stage/vendor/wheels | grep -qi '^textual-'
+          ls stage/vendor/wheels | grep -qi '^pyarrow-'
+          ls stage/vendor/wheels | grep -qi '^scikit_learn-'
+
+      - name: Prepare the application source
+        run: |
+          set -euo pipefail
+          mkdir -p stage/app
+          rsync -a --delete \
+            --exclude '.venv' --exclude 'data' --exclude 'tests' --exclude 'tinvest/results' \
+            --exclude 'docker' --exclude '.env' --exclude '.env.*' \
+            --exclude '.python-version' --exclude '__pycache__' \
+            --exclude '.pytest_cache' --exclude '*.pyc' \
+            "$APP_DIR/" stage/app/
+          cp "$APP_DIR/.python-version" stage/app/.python-version
+
+      - name: Build the relocatable virtualenv
+        run: |
+          set -euo pipefail
+          (
+            cd stage/app
+            UV_CACHE_DIR="$GITHUB_WORKSPACE/.uv-cache" \
+            UV_PYTHON_DOWNLOADS=never \
+            UV_LINK_MODE=copy \
+            UV_SYSTEM_CERTS=1 \
+              "$GITHUB_WORKSPACE/stage/runtime/bin/uv" sync \
+                --frozen --no-dev --extra tui --no-install-project \
+                --python "$GITHUB_WORKSPACE/stage/runtime/bin/python3.12"
+          )
+          rm -rf stage/app/.uv-cache
+          (
+            cd stage/app
+            LD_LIBRARY_PATH="$GITHUB_WORKSPACE/stage/vendor/lib" \
+              .venv/bin/python -c 'import tinvest, sklearn, textual, pandas, clickhouse_connect, psycopg'
+          )
+          test -f stage/app/.venv/pyvenv.cfg
+
+      - name: Smoke the vendor bundle
+        run: |
+          set -euo pipefail
+          stage/vendor/clickhouse local --query "SELECT version()"
+          stage/runtime/bin/python3.12 -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+          test -x stage/vendor/postgres/bin/initdb
+          test -f stage/share/seed/manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-vendor
+          path: stage
+          retention-days: 3
+          if-no-files-found: error
+
+  # -------------------------------------------------------------------------
+  # The seed: committed by default, optionally rebuilt from a live API run.
+  # -------------------------------------------------------------------------
+  seed:
+    runs-on: ubuntu-22.04
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8-alpine
+        env:
+          CLICKHOUSE_DB: tinvest
+          CLICKHOUSE_USER: tinvest
+          CLICKHOUSE_PASSWORD: tinvest
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --user tinvest --password tinvest --query 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TINVEST_TOKEN: ${{ secrets.TINVEST_TOKEN }}
+      TINVEST_CLICKHOUSE_HOST: 127.0.0.1
+      TINVEST_CLICKHOUSE_PORT: "8123"
+      TINVEST_CLICKHOUSE_DB: tinvest
+      TINVEST_CLICKHOUSE_USER: tinvest
+      TINVEST_CLICKHOUSE_PASSWORD: tinvest
+      TINVEST_RUN_STORE: file
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Refresh requested but no token
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN == ''
+        run: echo "::warning::refresh_seed was requested, but secrets.TINVEST_TOKEN is empty; keeping the committed seed"
+
+      - name: Build the default portfolio from the API
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN != ''
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          uv sync --frozen --no-dev --extra tui
+          printf 'TINVEST_TOKEN=%s\n' "$TINVEST_TOKEN" > .env
+          uv run python -m tinvest.research
+
+      - name: Export the seed
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_seed && env.TINVEST_TOKEN != ''
+        run: |
+          set -euo pipefail
+          uv run --project "$APP_DIR" python packaging/portable/make_seed.py \
+            --out packaging/portable/share/seed \
+            --host 127.0.0.1 --port 8123 --user tinvest --password tinvest --database tinvest
+
+      - name: Validate the seed manifest and hashes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          sys.path.insert(0, "src/backend")
+          from tinvest.clickhouse.schema import CH_MIGRATIONS
+
+          root = pathlib.Path("packaging/portable/share/seed")
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          assert manifest["doc"] == "seed", manifest.get("doc")
+          assert manifest["ch_schema_version"] == CH_MIGRATIONS[-1][0], (
+              manifest["ch_schema_version"],
+              CH_MIGRATIONS[-1][0],
+          )
+          assert len(manifest["tickers"]) == 15, manifest["tickers"]
+          for name, expected in manifest["sha256"].items():
+              path = root / "clickhouse" / name
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert digest == expected, f"{name}: {digest} != {expected}"
+          for table, rows in manifest["rows"].items():
+              assert (root / "clickhouse" / f"{table}.native.gz").is_file(), table
+              assert isinstance(rows, int) and rows >= 0
+          print(f"seed OK: {manifest['sample_id']}, {sum(manifest['rows'].values())} rows")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seed
+          path: packaging/portable/share/seed
+          retention-days: 3
+          if-no-files-found: error
+
+  # -------------------------------------------------------------------------
+  # Assemble the archive, pin versions, hash everything.
+  # -------------------------------------------------------------------------
+  package:
+    needs: [lint, vendor, seed]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-vendor
+          path: stage
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: seed
+          path: stage/share/seed
+
+      - name: Assemble the distribution tree
+        run: |
+          set -euo pipefail
+          rm -rf tinvest-linux-x86_64
+          mv stage tinvest-linux-x86_64
+          chmod +x tinvest-linux-x86_64/install.sh tinvest-linux-x86_64/uninstall.sh tinvest-linux-x86_64/bin/tinvest
+          test -f tinvest-linux-x86_64/share/requirements.txt
+          test -f tinvest-linux-x86_64/share/seed/manifest.json
+          test -d tinvest-linux-x86_64/runtime
+          test -d tinvest-linux-x86_64/vendor/wheels
+          test -d tinvest-linux-x86_64/app/.venv
+
+      - name: Generate LICENSES from the installed distributions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          app = pathlib.Path("tinvest-linux-x86_64/app")
+          site = next((app / ".venv/lib").glob("python3.12/site-packages"))
+          out = pathlib.Path("tinvest-linux-x86_64/vendor/LICENSES")
+          out.mkdir(parents=True, exist_ok=True)
+          count = 0
+          for dist in sorted(site.glob("*.dist-info")):
+              metadata = (dist / "METADATA").read_text(encoding="utf-8", errors="replace")
+              name = re.search(r"^Name: (.+)$", metadata, re.MULTILINE)
+              version = re.search(r"^Version: (.+)$", metadata, re.MULTILINE)
+              license_lines = [line for line in metadata.splitlines()
+                               if line.startswith(("License:", "License-Expression:", "Classifier: License"))]
+              if not name:
+                  continue
+              safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{name.group(1)}-{version.group(1) if version else 'unknown'}")
+              body = "\n".join([f"Name: {name.group(1)}", f"Version: {version.group(1) if version else 'unknown'}",
+                                *license_lines]) + "\n"
+              (out / f"{safe}.txt").write_text(body, encoding="utf-8")
+              count += 1
+          print(f"{count} license summaries written to {out}")
+          PY
+
+      - name: Write dist-info/manifest.json
+        run: |
+          set -euo pipefail
+          mkdir -p tinvest-linux-x86_64/dist-info
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          from datetime import datetime, timezone
+
+          root = pathlib.Path("tinvest-linux-x86_64")
+          pyproject_text = (root / "app/pyproject.toml").read_text(encoding="utf-8")
+          version = re.search(r'^version = "([^"]+)"', pyproject_text, re.MULTILINE).group(1)
+          seed = json.loads((root / "share/seed/manifest.json").read_text(encoding="utf-8"))
+          manifest = {
+              "doc": "distribution",
+              "name": "tinvest",
+              "version": version,
+              "git_commit": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ.get("GITHUB_REF_NAME", ""),
+              "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "python": os.environ["PYTHON_VERSION"],
+              "uv": os.environ["UV_VERSION"],
+              "clickhouse": os.environ["CLICKHOUSE_VERSION"],
+              "postgresql": os.environ["PG_VERSION"],
+              "platform": "linux-x86_64",
+              "glibc_floor": "2.28",
+              "defaults": {
+                  "run_store": "postgres",
+                  "ports": {"api": 18000, "postgresql": 15432,
+                            "clickhouse_http": 18123, "clickhouse_native": 19000},
+              },
+              "seed": {
+                  "sample_id": seed["sample_id"],
+                  "catalog_id": seed["catalog_id"],
+                  "ch_schema_version": seed["ch_schema_version"],
+                  "generated_at": seed["generated_at"],
+                  "tickers": seed["tickers"],
+                  "panel_start": seed["panel_start"],
+                  "panel_end": seed["panel_end"],
+                  "rows": seed["rows"],
+                  "sha256": seed["sha256"],
+                  "clickhouse_version": seed["clickhouse_version"],
+              },
+          }
+          (root / "dist-info/manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          print(f"version {manifest['version']}, commit {manifest['git_commit'][:7]}")
+          PY
+
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
+          (
+            cd tinvest-linux-x86_64
+            find . -type f ! -path './dist-info/SHA256SUMS' -print0 |
+              LC_ALL=C sort -z |
+              xargs -0 sha256sum > dist-info/SHA256SUMS
+          )
+          wc -l tinvest-linux-x86_64/dist-info/SHA256SUMS
+
+      - name: Create the archive (deterministic tar)
+        id: tar
+        run: |
+          set -euo pipefail
+          epoch=$(git log -1 --format=%ct)
+          sha7=${GITHUB_SHA::7}
+          archive="tinvest-linux-x86_64-${sha7}.tar.gz"
+          tar --sort=name --mtime="@${epoch}" --owner=0 --group=0 --numeric-owner \
+            -czf "$archive" tinvest-linux-x86_64
+          sha256sum "$archive" > "${archive}.sha256"
+          cp "tinvest-linux-x86_64/dist-info/manifest.json" "tinvest-linux-x86_64-${sha7}.manifest.json"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          du -h "$archive"
+          echo "sha7=$sha7" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            tinvest-linux-x86_64-*.tar.gz
+            tinvest-linux-x86_64-*.tar.gz.sha256
+            tinvest-linux-x86_64-*.manifest.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # -------------------------------------------------------------------------
+  # Install and run inside the oldest supported glibc and every major distro,
+  # with the network switched off.
+  # -------------------------------------------------------------------------
+  smoke:
+    needs: [package]
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            flags: ""
+            extra: relocation
+          - image: debian:11
+            flags: ""
+            extra: ""
+          - image: debian:10
+            flags: ""
+            extra: ""
+          - image: almalinux:8
+            flags: ""
+            extra: ""
+          - image: debian:11
+            flags: "--no-postgres"
+            extra: "file-mode bootstrap"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Install and verify in ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --network none \
+            -e SMOKE_FLAGS="${{ matrix.flags }}" \
+            -e SMOKE_EXTRA="${{ matrix.extra }}" \
+            -v "$PWD:/work" -w /work \
+            "${{ matrix.image }}" \
+            bash -c '
+              set -euo pipefail
+              id -u tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
+              chown -R tester:tester /work
+              runuser -u tester -- env HOME=/home/tester \
+                SMOKE_FLAGS="$SMOKE_FLAGS" SMOKE_EXTRA="$SMOKE_EXTRA" \
+                /bin/bash /work/packaging/portable/tests/smoke-container.sh /work/dist
+            '
+
+  # -------------------------------------------------------------------------
+  # Rolling `latest` prerelease. Tags are only a version source, not a trigger.
+  # -------------------------------------------------------------------------
+  release:
+    needs: [package, smoke]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish the rolling latest prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest portable build
+          prerelease: true
+          make_latest: false
+          body: |
+            Portable user-mode build for Linux x86_64 (glibc >= 2.28).
+
+            ```
+            tar xzf tinvest-linux-x86_64-*.tar.gz
+            cd tinvest-linux-x86_64-*
+            ./install.sh
+            tinvest
+            ```
+
+            No root, no systemd, no network. See README_INSTALL.md inside the archive.
+          files: |
+            dist/tinvest-linux-x86_64-*.tar.gz
+            dist/tinvest-linux-x86_64-*.tar.gz.sha256
+            dist/tinvest-linux-x86_64-*.manifest.json
+          fail_on_unmatched_files: true
