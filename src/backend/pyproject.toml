@@ -17,6 +17,7 @@ dependencies = [
     "scipy>=1.18.1",
     "statsmodels>=0.15.0",
     "t-tech-investments",
+    "tzdata",
     "uvicorn[standard]",
 ]
 

@@ -3374,6 +3374,7 @@ dependencies = [
     { name = "scipy" },
     { name = "statsmodels" },
     { name = "t-tech-investments" },
+    { name = "tzdata" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -3405,6 +3406,7 @@ requires-dist = [
     { name = "statsmodels", specifier = ">=0.15.0" },
     { name = "t-tech-investments", index = "https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=8.2,<9" },
+    { name = "tzdata" },
     { name = "uvicorn", extras = ["standard"] },
 ]
 provides-extras = ["tui"]
