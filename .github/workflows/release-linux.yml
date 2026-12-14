@@ -642,12 +642,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One Debian cell on purpose: 10 is the oldest supported glibc
-          # (2.28), so it exercises the declared floor. Other distros were
-          # verified manually; install.sh keeps enforcing the floor.
-          - image: debian:10
+          # A modern distro plus the declared glibc floor (Debian 10 = 2.28).
+          - image: ubuntu:22.04
             flags: ""
             extra: relocation
+          - image: debian:10
+            flags: ""
+            extra: ""
     steps:
       - uses: actions/checkout@v4
 
