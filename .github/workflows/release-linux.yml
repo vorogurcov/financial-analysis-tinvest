@@ -295,6 +295,8 @@ jobs:
         with:
           name: runtime-vendor
           path: stage
+          # .venv and .python-version are hidden paths; v4 skips them by default.
+          include-hidden-files: true
           retention-days: 3
           if-no-files-found: error
 
@@ -427,11 +429,48 @@ jobs:
           rm -rf tinvest-linux-x86_64
           mv stage tinvest-linux-x86_64
           chmod +x tinvest-linux-x86_64/install.sh tinvest-linux-x86_64/uninstall.sh tinvest-linux-x86_64/bin/tinvest
-          test -f tinvest-linux-x86_64/share/requirements.txt
-          test -f tinvest-linux-x86_64/share/seed/manifest.json
-          test -d tinvest-linux-x86_64/runtime
-          test -d tinvest-linux-x86_64/vendor/wheels
-          test -d tinvest-linux-x86_64/app/.venv
+
+          # The old version of this step only ran `test -f`/`test -d`, which
+          # fail silently. Report exactly what is missing and show the tree.
+          require_file() {
+              if [ -f "$1" ]; then
+                  echo "ok: file $1"
+                  return 0
+              fi
+              echo "::error::missing file: $1"
+              return 1
+          }
+          require_dir() {
+              if [ -d "$1" ]; then
+                  echo "ok: dir  $1"
+                  return 0
+              fi
+              echo "::error::missing directory: $1"
+              return 1
+          }
+          dump_tree() {
+              echo "--- top level ---"
+              ls -la tinvest-linux-x86_64 || true
+              echo "--- sizes ---"
+              du -sh tinvest-linux-x86_64/app/.venv tinvest-linux-x86_64/runtime \
+                  tinvest-linux-x86_64/vendor/wheels tinvest-linux-x86_64/share/seed 2>/dev/null || true
+              echo "--- directories (depth 3) ---"
+              find tinvest-linux-x86_64 -maxdepth 3 -type d -print | sort || true
+              echo "--- app/ contents ---"
+              ls -la tinvest-linux-x86_64/app 2>/dev/null || true
+          }
+
+          failed=0
+          require_file tinvest-linux-x86_64/share/requirements.txt || failed=1
+          require_file tinvest-linux-x86_64/share/seed/manifest.json || failed=1
+          require_dir tinvest-linux-x86_64/runtime || failed=1
+          require_dir tinvest-linux-x86_64/vendor/wheels || failed=1
+          require_dir tinvest-linux-x86_64/app/.venv || failed=1
+          if [ "$failed" -ne 0 ]; then
+              dump_tree
+              exit 1
+          fi
+          echo "distribution tree assembled OK"
 
       - name: Generate LICENSES from the installed distributions
         run: |
