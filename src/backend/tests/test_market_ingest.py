@@ -1,8 +1,8 @@
-"""Incremental ingest policy: initial / top-up / refresh, retries and degraded."""
+"""Incremental ingest policy: initial / backfill / top-up / refresh / covered."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -12,11 +12,14 @@ import pytest
 from tinvest.clickhouse.candles import CandleState
 from tinvest.client.frames import CandleFrame
 from tinvest.common.cancel import CancelToken, RunCancelled, cancel_scope
+from tinvest.execution.period import period_bounds
 from tinvest.market import ingest as ingest_module
 from tinvest.market.ingest import MARKET_HISTORY_DAYS, ingest_ticker
 from tinvest.research.universe import BETWEEN_INSTRUMENTS_S, RETRY_PAUSES_S
 
 MAX_TIME = datetime(2024, 1, 10, tzinfo=timezone.utc)
+START = date(2022, 1, 1)
+END = date(2024, 1, 31)
 
 
 def _frame(rows: int = 5) -> CandleFrame:
@@ -47,9 +50,14 @@ class Harness:
         self.cancel_on_check: int | None = None
         self.write_error: Exception | None = None
 
-    def fetch(self, token: str, config: Any, *, allow_empty: bool, since: Any) -> Any:
+    def fetch(self, token: str, config: Any, *, allow_empty: bool, since: Any, until: Any = None) -> Any:
         self.fetches.append(
-            {"ticker": config.ticker, "allow_empty": allow_empty, "since": since}
+            {
+                "ticker": config.ticker,
+                "allow_empty": allow_empty,
+                "since": since,
+                "until": until,
+            }
         )
         if self.outcomes:
             outcome = self.outcomes.pop(0)
@@ -87,30 +95,39 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Harness:
 
 
 def _ingest(**kwargs: Any):
-    parameters = {
+    parameters: dict[str, Any] = {
         "ticker": "AAA",
         "figi": "FIGI_AAA",
         "class_code": "TQBR",
         "refresh": False,
+        "start": START,
+        "end": END,
     }
     parameters.update(kwargs)
     return ingest_ticker("client", "token", **parameters)
 
 
-def _assert_full_window(result) -> None:
-    expected = datetime.now(timezone.utc) - timedelta(days=MARKET_HISTORY_DAYS)
-    assert abs((result.window_start - expected).total_seconds()) < 60
+def _assert_period_window(result) -> None:
+    lo, hi = period_bounds(START, END)
+    assert result.window_start == lo
+    assert result.window_end == hi
 
 
-def test_initial_downloads_the_full_window(harness: Harness) -> None:
+def test_market_history_days_is_the_default_window_constant() -> None:
+    assert MARKET_HISTORY_DAYS == 730
+
+
+def test_initial_downloads_the_selected_window(harness: Harness) -> None:
     result = _ingest()
 
     assert result.mode == "initial"
     assert result.error is None
     assert result.n_fetched == 5
     assert result.n_total == 5
-    _assert_full_window(result)
+    _assert_period_window(result)
     assert harness.fetches[0]["allow_empty"] is False
+    assert harness.fetches[0]["since"] == result.window_start
+    assert harness.fetches[0]["until"] == result.window_end
     assert result.window_end > result.window_start
     assert harness.writes[0]["ticker"] == "AAA"
     assert harness.writes[0]["class_code"] == "TQBR"
@@ -125,18 +142,64 @@ def test_existing_history_tops_up_only_the_tail(harness: Harness) -> None:
     assert result.mode == "topup"
     assert result.window_start == MAX_TIME
     assert harness.fetches[0]["since"] == MAX_TIME
+    assert harness.fetches[0]["until"] == result.window_end
     assert harness.fetches[0]["allow_empty"] is True
     # The overlapping last bar is re-fetched, so the count is approximate.
     assert result.n_total == 100
 
 
-def test_refresh_reloads_the_full_window_without_narrowing(harness: Harness) -> None:
+def test_missing_head_is_a_backfill_of_the_full_window(harness: Harness) -> None:
+    # Stored history starts after the selected start: one full-window fetch
+    # covers the missing head, and upsert is idempotent for the overlap.
+    harness.state_value = CandleState(100, datetime(2023, 6, 1), MAX_TIME)
+
+    result = _ingest()
+
+    assert result.mode == "backfill"
+    _assert_period_window(result)
+    assert harness.fetches[0]["since"] == result.window_start
+    assert harness.fetches[0]["until"] == result.window_end
+    assert harness.fetches[0]["allow_empty"] is True
+
+
+def test_strict_coverage_makes_no_api_call(harness: Harness) -> None:
+    lo, hi = period_bounds(START, END)
+    harness.state_value = CandleState(500, lo, hi)
+
+    result = _ingest()
+
+    assert result.mode == "covered"
+    assert result.n_fetched == 0
+    assert result.n_total == 500
+    assert result.window_start is None and result.window_end is None
+    assert harness.fetches == []
+    assert harness.writes == []
+    assert harness.pauses == []
+
+
+def test_weekend_boundary_is_an_honest_cheap_backfill(harness: Harness) -> None:
+    # Sunday start: stored bars only exist on trading days, so min_time > lo
+    # remains true and the next run does a cheap allow_empty backfill.
+    weekend_start = date(2024, 1, 7)  # Sunday
+    lo, hi = period_bounds(weekend_start, END)
+    harness.state_value = CandleState(100, datetime(2024, 1, 8, tzinfo=timezone.utc), hi)
+
+    result = _ingest(start=weekend_start)
+
+    assert result.mode == "backfill"
+    assert result.window_start == lo
+    assert result.window_end == hi
+    assert harness.fetches[0]["since"] == lo
+    assert harness.fetches[0]["allow_empty"] is True
+
+
+def test_refresh_reloads_the_selected_window_without_narrowing(harness: Harness) -> None:
     harness.state_value = CandleState(100, datetime(2015, 1, 1), MAX_TIME)
 
     result = _ingest(refresh=True)
 
     assert result.mode == "refresh"
-    _assert_full_window(result)
+    _assert_period_window(result)
     assert harness.fetches[0]["allow_empty"] is False
 
 

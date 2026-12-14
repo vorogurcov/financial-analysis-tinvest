@@ -212,7 +212,7 @@ COMMANDS: tuple[Command, ...] = (
     Command(
         "settings",
         "Строчный экран настроек с автосохранением",
-        "/settings [output data|charts|theme <name>]",
+        "/settings [output data|charts|save|theme <name>]",
         category="view",
         handler="cmd_settings",
     ),

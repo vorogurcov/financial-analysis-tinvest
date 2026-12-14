@@ -338,6 +338,57 @@ def test_tab_completion_selects_experiment_and_params_show(tmp_path) -> None:
     asyncio.run(scenario())
 
 
+def test_up_down_navigate_command_history(tmp_path) -> None:
+    async def scenario() -> None:
+        app = build_app(tmp_path)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.1)
+            await enter(pilot, app, "/set horizon 10")
+            await enter(pilot, app, "/set horizon 12")
+            await enter(pilot, app, "/experiment volume")
+            composer = app.query_one("#composer", Composer)
+            palette = app.query_one("#palette", SuggestionList)
+            assert composer.value == ""
+
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            assert composer.value == "/experiment volume"
+            assert not palette.visible
+
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            assert composer.value == "/set horizon 12"
+            assert not palette.visible
+
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            assert composer.value == "/set horizon 10"
+
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert composer.value == "/set horizon 12"
+
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert composer.value == "/experiment volume"
+
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert composer.value == ""
+
+            # An unsent draft is restored after walking back to the newest row.
+            composer.value = "draft note"
+            await pilot.pause(0.05)
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            assert composer.value == "/experiment volume"
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert composer.value == "draft note"
+
+    asyncio.run(scenario())
+
+
 def test_demo_run_renders_card_summary_and_output_modes(tmp_path) -> None:
     async def scenario() -> None:
         app = build_app(tmp_path, demo=True, token=None)
@@ -389,6 +440,15 @@ def test_demo_run_renders_card_summary_and_output_modes(tmp_path) -> None:
             await enter(pilot, app, "/charts")
             assert app.transcript.cards()[-1]._show_charts() is True
             assert "Regimes" in card_text(app.transcript.cards()[-1])
+
+            # Save mode hides inline charts and reports that files were saved.
+            await enter(pilot, app, "/settings output save")
+            saved = app.transcript.cards()[-1]
+            assert app.settings.output_mode == "save"
+            assert saved.force_charts is False
+            assert saved._show_charts() is False
+            assert "Regimes" not in card_text(saved)
+            assert "Графики сохраняются в папку" in card_text(saved)
 
         payload = json.loads(chat_files(tmp_path)[0].read_text(encoding="utf-8"))
         run_entries = [entry for entry in payload["entries"] if entry["kind"] == "run"]

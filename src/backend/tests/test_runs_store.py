@@ -152,7 +152,8 @@ def test_service_persists_done_result_and_reloads(tmp_path):
     assert reloaded is not None
     assert reloaded.status == "done"
     assert reloaded.params == {"window": 63}
-    assert reloaded.sample == {"lookback_days": 30}
+    assert reloaded.sample["lookback_days"] == 30
+    assert reloaded.sample["start_date"] and reloaded.sample["end_date"]
     assert [item.id for item in FileRunStore(tmp_path).list()] == [run.id]
 
 

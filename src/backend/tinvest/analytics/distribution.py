@@ -92,11 +92,12 @@ class DistributionConfig:
     working path therefore reads no ``data/processed`` file at all.
     """
 
-    figures_dir: Path
+    figures_dir: Path | None
     universe: UniverseFrame
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "figures_dir", Path(self.figures_dir))
+        if self.figures_dir is not None:
+            object.__setattr__(self, "figures_dir", Path(self.figures_dir))
         if not isinstance(self.universe, UniverseFrame):
             raise TypeError("DistributionConfig.universe must be a UniverseFrame")
 
@@ -211,6 +212,10 @@ class ReturnDistribution(Analysis[DistributionTables]):
         if self._panel is None or self._metrics is None:
             raise RuntimeError("Call prepare() and analyze() before plot()")
         figures_dir = self.config.figures_dir
+        if figures_dir is None:
+            fig, ax = plt.subplots(figsize=(10, 5))
+            ax.set_axis_off()
+            return fig
         figures_dir.mkdir(parents=True, exist_ok=True)
 
         hist_fig = _plot_return_hist(self._panel, figures_dir / "task1_return_hist.png")

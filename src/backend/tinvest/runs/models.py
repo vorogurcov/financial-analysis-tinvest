@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 QUEUED = "queued"
 PREPARING_SAMPLE = "preparing_sample"
@@ -114,6 +114,10 @@ class Run:
     message: str | None = None
     error: str | None = None
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    #: Whether this run saves real Matplotlib PNG charts on disk.
+    save_charts: bool = True
+    #: Snapshot of the chat name at enqueue time; folder naming only, never changes.
+    session_name: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -145,6 +149,8 @@ class Run:
             "message": self.message,
             "error": self.error,
             "artifacts": self.artifacts,
+            "save_charts": self.save_charts,
+            "session_name": self.session_name,
         }
         return json_safe(payload)
 
@@ -185,4 +191,10 @@ class Run:
             message=data.get("message"),
             error=data.get("error"),
             artifacts=list(data.get("artifacts") or []),
+            save_charts=(
+                True
+                if data.get("save_charts") is None
+                else bool(data.get("save_charts"))
+            ),
+            session_name=_optional_str(data.get("session_name")),
         )

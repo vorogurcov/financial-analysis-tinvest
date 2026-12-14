@@ -36,6 +36,7 @@ data/
 figures/
 notebooks/results/
 src/backend/tinvest/results/
+results/
 
 # Jupyter
 .ipynb_checkpoints/

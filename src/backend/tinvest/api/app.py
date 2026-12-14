@@ -15,6 +15,7 @@ from tinvest.api.runs import run_manager
 from tinvest.clickhouse.catalog import included_tickers
 from tinvest.clickhouse.errors import ClickHouseError
 from tinvest.common.paths import project_root
+from tinvest.execution.period import resolve_period
 from tinvest.runs.service import RunService
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ class RunRequest(BaseModel):
     sample: dict[str, Any] | None = None
     # ``None`` keeps the service default (live for the API).
     mode: str | None = None
+    # ``None`` falls back to TINVEST_SAVE_REAL_CHARTS (default 1).
+    save_charts: bool | None = None
 
 
 def _load_env() -> None:
@@ -33,6 +36,11 @@ def _load_env() -> None:
     env_path = project_root() / ".env"
     if env_path.is_file():
         load_dotenv(env_path)
+
+
+def _save_charts_default() -> bool:
+    raw = os.getenv("TINVEST_SAVE_REAL_CHARTS", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
 
 
 def _load_token() -> str:
@@ -99,13 +107,23 @@ def create_app(run_service: RunService | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Unknown experiment: {body.experiment}")
         if body.sample is None:
             raise HTTPException(status_code=400, detail="sample parameters are required")
+        sample = dict(body.sample)
         try:
+            # Early validation for a clear 400; the service normalizes again.
+            resolve_period(sample)
+            _load_env()
+            save_charts = (
+                body.save_charts
+                if body.save_charts is not None
+                else _save_charts_default()
+            )
             record = manager.start(
                 experiment=body.experiment,
                 token=_load_token(),
                 params=body.params,
-                sample=body.sample,
+                sample=sample,
                 mode=body.mode,
+                save_charts=save_charts,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

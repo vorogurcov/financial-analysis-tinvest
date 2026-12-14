@@ -14,7 +14,9 @@ from typing import Any
 
 from tinvest.common.jsonio import atomic_write_json, read_json
 
-OUTPUT_MODES = ("data", "charts")
+# Output modes are mutually exclusive: either charts are saved to disk
+# ("save") or they stay in the TUI ("charts" shows them, "data" hides them).
+OUTPUT_MODES = ("data", "charts", "save")
 
 
 @dataclass
@@ -35,6 +37,17 @@ class TuiSettings:
         output_mode = str(data.get("output_mode") or "data")
         if output_mode not in OUTPUT_MODES:
             output_mode = "data"
+        # Legacy files had an independent ``save_real_charts`` flag next to
+        # output_mode. Fold it into the single mode: data + saving was "save";
+        # charts keeps showing charts in the TUI.
+        if output_mode == "data" and "save_real_charts" in data:
+            raw_save = data.get("save_real_charts")
+            if isinstance(raw_save, str):
+                saved = raw_save.strip().lower() not in {"0", "false", "off", "no", "выкл"}
+            else:
+                saved = bool(raw_save) if raw_save is not None else False
+            if saved:
+                output_mode = "save"
         theme = str(data.get("theme") or "dark")
         last_chat_id = data.get("last_chat_id")
         return cls(

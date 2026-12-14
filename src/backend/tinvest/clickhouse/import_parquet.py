@@ -38,6 +38,7 @@ from tinvest.clickhouse.publish import publish_sample
 from tinvest.clickhouse.reader import count_rows
 from tinvest.common.cancel import RunCancelled
 from tinvest.common.paths import project_root
+from tinvest.execution.period import resolve_period
 from tinvest.execution.sample import SampleBundle, SampleKey
 from tinvest.portfolios.models import DEFAULT_PORTFOLIO_TICKERS
 from tinvest.research.panel import equal_weight_market, load_panel
@@ -105,13 +106,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Data is not available: {exc}", file=sys.stderr)
         return 1
     market = equal_weight_market(panel)
+    today = moscow_today()
+    period_start, period_end = resolve_period({}, today=today)
     bundle = SampleBundle(
         key=SampleKey(
-            as_of=moscow_today(),
+            as_of=today,
             min_bars=0,
             return_jump=args.return_jump,
             refresh=False,
             tickers=DEFAULT_PORTFOLIO_TICKERS,
+            start=period_start,
+            end=period_end,
         ),
         universe=universe,
         panel=panel,

@@ -24,6 +24,7 @@ from textual.widgets import Header, Static
 
 from tinvest.catalog import list_experiments
 from tinvest.common.paths import project_root
+from tinvest.execution.period import resolve_period
 from tinvest.portfolios.controller import PortfolioController
 from tinvest.portfolios.models import DEFAULT_PORTFOLIO_ID, Portfolio
 from tinvest.portfolios.store import PortfolioStore
@@ -93,6 +94,7 @@ from tinvest.tui.widgets.transcript import Transcript
 from tinvest.tui.widgets.transcript_entry import (
     command_widget,
     experiment_widget,
+    link_widget,
     message_widget,
     note_widget,
     run_placeholder_widget,
@@ -346,6 +348,8 @@ class TinvestTui(App[None]):
             return note_widget(entry, index)
         if entry.kind in {"info", "warn", "error"}:
             return message_widget(entry, index)
+        if entry.kind == "link":
+            return link_widget(entry, index)
         if entry.kind == "table":
             return table_widget(entry, index)
         if entry.kind == "experiment":
@@ -367,10 +371,21 @@ class TinvestTui(App[None]):
             )
         return message_widget(entry, index)
 
+    def _backfill_run_links(self, chat: Chat) -> None:
+        """Add missing results-folder links from persisted run artifacts."""
+        for entry in list(chat.entries):
+            if entry.kind != "run" or not entry.run_id:
+                continue
+            run = self.service.get(entry.run_id)
+            if run is None or run.chat_id != chat.id:
+                continue
+            self.chats.ensure_link_entry(chat.id, run)
+
     async def _rebuild_transcript(self) -> None:
         chat = self.chats.current
         if chat is None:
             return
+        self._backfill_run_links(chat)
         widgets = [self._widget_for(entry, index) for index, entry in enumerate(chat.entries)]
         await self.transcript.rebuild(widgets)
         self._highlighted_entry = None
@@ -406,8 +421,12 @@ class TinvestTui(App[None]):
     def on_input_changed(self, event: Any) -> None:
         if getattr(event.input, "id", None) != "composer":
             return
+        composer = self.query_one(Composer)
+        if composer.consume_history_echo(event.value):
+            self._hide_palette()
+            return
         self._refresh_palette(event.value)
-        self.query_one(Composer).reset_history_cursor()
+        composer.reset_history_cursor()
 
     async def on_input_submitted(self, event: Any) -> None:
         if getattr(event.input, "id", None) != "composer":
@@ -595,8 +614,8 @@ class TinvestTui(App[None]):
             palette.move(-1)
             return
         composer = self.query_one(Composer)
-        if not composer.value and composer.history_previous():
-            self._refresh_palette(composer.value)
+        if composer.history_previous():
+            self._hide_palette()
 
     def action_palette_down(self) -> None:
         palette = self.safe_query(SuggestionList)
@@ -604,8 +623,8 @@ class TinvestTui(App[None]):
             palette.move(1)
             return
         composer = self.query_one(Composer)
-        if not composer.value and composer.history_next():
-            self._refresh_palette(composer.value)
+        if composer.history_next():
+            self._hide_palette()
 
     def action_complete(self) -> None:
         composer = self.query_one(Composer)
@@ -826,6 +845,27 @@ class TinvestTui(App[None]):
                 card.refresh_render()
         self._update_status()
 
+    def _sync_run_link(self, run: Run) -> None:
+        """Persist the link into the owner chat and append its widget if open."""
+        if not run.chat_id:
+            return
+        added = self.chats.ensure_link_entry(run.chat_id, run)
+        if not added:
+            return
+        chat = self.chats.current
+        if chat is None or chat.id != run.chat_id:
+            return
+        index = len(chat.entries) - 1
+        entry = chat.entries[index]
+        widget = self._widget_for(entry, index)
+        self.run_worker(self._append_transcript_widget(widget), group="ui", exclusive=False)
+
+    async def _append_transcript_widget(self, widget: Any) -> None:
+        try:
+            await self.transcript.append(widget)
+        except Exception:  # noqa: BLE001 — a link widget must not break polling
+            logger.exception("Could not append transcript widget")
+
     def _on_run_finish(self, run: Run) -> None:
         chat = self.chats.current
         if chat is not None and run.chat_id == chat.id:
@@ -843,6 +883,7 @@ class TinvestTui(App[None]):
                 "info",
                 f"«{name}»: {run.experiment} — {status_label(run.status)}",
             )
+        self._sync_run_link(run)
         self._update_status()
         if run.status == ERROR:
             first_line = (run.error or "").strip().splitlines()
@@ -859,6 +900,23 @@ class TinvestTui(App[None]):
             self._poll_timer.stop()
             self._poll_timer = None
 
+    def _refresh_active_card(self) -> None:
+        """Re-render the active run card so its elapsed timer ticks every poll.
+
+        Run status/updated_at do not change while a long phase (sample assembly
+        or analytics) is running, so the status-driven update alone would leave
+        the card frozen at the elapsed value from the phase change.
+        """
+        chat = self.chats.current
+        active = self.run_controller.active()
+        if chat is None or active is None or active.is_terminal or active.chat_id != chat.id:
+            return
+        card = self._card_for(active.id)
+        if card is None:
+            return
+        card.cancel_requested = active.id in self.run_controller.cancel_requested_ids
+        card.set_run(active)
+
     def _poll_tick(self) -> None:
         try:
             self.run_controller.poll()
@@ -869,6 +927,7 @@ class TinvestTui(App[None]):
                 self.queue_message("error", f"Не удалось прочитать статус прогона: {exc}")
             return
         self._poll_error_reported = False
+        self._refresh_active_card()
         self._update_status()
 
     def on_transcript_scroll(self) -> None:
@@ -1044,6 +1103,8 @@ class TinvestTui(App[None]):
                 sample=sample,
                 mode=effective,
                 chat_id=chat.id,
+                save_charts=self.settings.output_mode == "save",
+                session_name=chat.name,
             )
         except (RuntimeError, ValueError) as exc:
             await self._message("error", f"Не удалось запустить: {exc}")
@@ -1530,6 +1591,14 @@ class TinvestTui(App[None]):
         if error:
             await self._message("error", error)
             return
+        if section == "sample":
+            candidate = dict(chat.sample)
+            candidate[name] = value
+            try:
+                resolve_period(candidate)
+            except ValueError as exc:
+                await self._message("error", str(exc))
+                return
         target = chat.sample if section == "sample" else chat.params
         target[name] = value
         self.chats.touch()
@@ -1821,7 +1890,7 @@ class TinvestTui(App[None]):
             section = parsed.args[0].lower()
             if section == "output":
                 if len(parsed.args) < 2:
-                    await self._message("error", "Использование: /settings output data|charts")
+                    await self._message("error", "Использование: /settings output data|charts|save")
                     return
                 await self._set_output_mode(parsed.args[1])
                 return
@@ -1831,7 +1900,7 @@ class TinvestTui(App[None]):
                     return
                 await self._apply_theme(parsed.args[1])
                 return
-            await self._message("error", "Использование: /settings [output data|charts]")
+            await self._message("error", "Использование: /settings [output data|charts|save]")
             return
         self._open_settings()
 
@@ -1861,14 +1930,14 @@ class TinvestTui(App[None]):
             self.settings_store.save(self.settings)
         except OSError:
             logger.warning("Could not persist TUI settings", exc_info=True)
-        if cleaned == "data":
-            # Data mode is authoritative: it hides charts even when /charts was
-            # used explicitly. /charts can bring them back for this session.
+        if cleaned != "charts":
+            # Only "charts" shows charts automatically; the other modes are
+            # authoritative and hide charts even after an explicit /charts.
             self._forced_charts.clear()
         transcript = self.safe_query(Transcript)
         if transcript is not None:
             for card in transcript.cards():
-                if cleaned == "data":
+                if cleaned != "charts":
                     card.set_force_charts(False)
                 card.set_output_mode(cleaned)
         self._update_status()
@@ -1890,10 +1959,16 @@ class TinvestTui(App[None]):
 
     async def _set_output_mode(self, mode: str, *, quiet: bool = False) -> None:
         if not self.set_output_mode_now(mode):
-            await self._message("error", "Режим вывода: data или charts.")
+            await self._message("error", "Режим вывода: data, charts или save.")
             return
         if not quiet:
             await self._message("info", f"Режим вывода: {self.settings.output_mode}.")
+
+    def copy_results_path(self, path: str | Path) -> None:
+        """Copy the results-folder path from a link click to the clipboard."""
+        target = str(path)
+        self.copy_to_clipboard(target)
+        self.notify("Ссылка на папку скопирована", timeout=2)
 
     async def _apply_theme(self, name: str, *, quiet: bool = False) -> None:
         if not self.set_theme_now(name):

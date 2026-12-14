@@ -68,4 +68,11 @@ MIGRATIONS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
             "ON runs (chat_id, created_at DESC)",
         ),
     ),
+    (
+        "0003_run_chart_link_fields",
+        (
+            "ALTER TABLE runs ADD COLUMN IF NOT EXISTS save_charts BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE runs ADD COLUMN IF NOT EXISTS session_name TEXT",
+        ),
+    ),
 )

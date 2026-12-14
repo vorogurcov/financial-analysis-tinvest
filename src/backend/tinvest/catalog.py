@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-FieldType = Literal["number", "integer", "boolean", "string"]
+FieldType = Literal["number", "integer", "boolean", "string", "date"]
 
 
 @dataclass(frozen=True)
@@ -33,9 +33,31 @@ class FieldSpec:
 
 
 SAMPLE_FIELDS: tuple[FieldSpec, ...] = (
-    # The collection window is a constant of the collector (MARKET_HISTORY_DAYS),
-    # so it is not a form field: a knob that changes nothing would lie.
-    FieldSpec("min_bars", "Минимум баров", "integer", 252, min=2, max=5000),
+    FieldSpec(
+        "start_date",
+        "Начало периода",
+        "date",
+        None,
+        required=False,
+        help="ГГГГ-ММ-ДД. Пусто = конец − 730 дней",
+    ),
+    FieldSpec(
+        "end_date",
+        "Конец периода",
+        "date",
+        None,
+        required=False,
+        help="ГГГГ-ММ-ДД. Пусто = сегодня (Москва)",
+    ),
+    FieldSpec(
+        "min_bars",
+        "Минимум баров",
+        "integer",
+        252,
+        min=2,
+        max=5000,
+        help="Минимум баров на тикер внутри выбранного периода",
+    ),
     FieldSpec("return_jump", "Порог скачка доходности", "number", 0.5, min=0.01, max=5.0, step=0.01),
     FieldSpec("refresh", "Обновить свечи с API", "boolean", False),
 )
@@ -47,7 +69,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "title": "Распределение доходностей",
         "description": "Волатильность, нормальность и связь с характеристиками инструментов.",
         "needs_sample": True,
-        "output_modes": ("data", "charts"),
+        "output_modes": ("data", "charts", "save"),
         "fields": [],
     },
     {
@@ -55,7 +77,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "title": "Влияние объёма",
         "description": "Аномальный оборот против модуля доходности и будущей волатильности.",
         "needs_sample": True,
-        "output_modes": ("data", "charts"),
+        "output_modes": ("data", "charts", "save"),
         "fields": [
             asdict(FieldSpec("horizon", "Горизонт RV", "integer", 5, min=2, max=60)),
             asdict(FieldSpec("volume_window", "Окно оборота", "integer", 21, min=2, max=120)),
@@ -67,7 +89,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "title": "Корреляции",
         "description": "Попарные корреляции и их зависимость от рыночной волатильности.",
         "needs_sample": True,
-        "output_modes": ("data", "charts"),
+        "output_modes": ("data", "charts", "save"),
         "fields": [
             asdict(FieldSpec("min_overlap", "Минимум перекрытия", "integer", 60, min=2, max=1000)),
             asdict(FieldSpec("window", "Скользящее окно", "integer", 63, min=2, max=500)),
@@ -121,7 +143,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "title": "Гипотезы",
         "description": "Автокорреляция, ARCH, день недели и устойчивость волатильности.",
         "needs_sample": True,
-        "output_modes": ("data", "charts"),
+        "output_modes": ("data", "charts", "save"),
         "fields": [
             asdict(FieldSpec("ljung_lags", "Лаги Ljung–Box", "integer", 10, min=1, max=40)),
             asdict(FieldSpec("arch_lags", "Лаги ARCH", "integer", 5, min=1, max=40)),
@@ -137,7 +159,7 @@ EXPERIMENTS: tuple[dict[str, Any], ...] = (
         "title": "Прогноз волатильности",
         "description": "Классификация повышенной 5-дневной реализованной волатильности.",
         "needs_sample": True,
-        "output_modes": ("data", "charts"),
+        "output_modes": ("data", "charts", "save"),
         "fields": [
             asdict(FieldSpec("horizon", "Горизонт", "integer", 5, min=2, max=60)),
             asdict(FieldSpec("quantile", "Квантиль метки", "number", 0.8, min=0.5, max=0.95, step=0.01)),

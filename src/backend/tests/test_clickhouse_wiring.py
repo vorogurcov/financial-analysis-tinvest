@@ -54,7 +54,7 @@ def test_artifacts_are_forwarded_to_the_callback_and_the_result(make_bundle) -> 
     assert seen == [artifact]
 
 
-def test_runner_receives_on_sample_and_not_on_artifact(make_bundle) -> None:
+def test_runner_receives_on_sample_on_artifact_and_results_dir(make_bundle) -> None:
     captured: dict[str, Any] = {}
 
     def runner(**kwargs: Any) -> dict[str, Any]:
@@ -62,12 +62,48 @@ def test_runner_receives_on_sample_and_not_on_artifact(make_bundle) -> None:
         return {"summary": {}, "charts": [], "message": None}
 
     wiring.with_analytics_store(runner)(
-        experiment="volume", token="t", params={}, sample={}
+        experiment="volume",
+        token="t",
+        params={},
+        sample={},
+        results_dir="/tmp/results/run",
     )
 
     assert callable(captured["on_sample"])
-    assert "on_artifact" not in captured
+    assert callable(captured["on_artifact"])
+    assert captured["results_dir"] == "/tmp/results/run"
     assert captured["experiment"] == "volume"
+
+
+def test_real_charts_artifact_is_forwarded_and_not_duplicated() -> None:
+    artifact = {
+        "kind": "real_charts",
+        "status": "written",
+        "path": "/tmp/results/run",
+        "files": ["task1_qq.png"],
+        "n_files": 1,
+    }
+    seen: list[dict[str, Any]] = []
+
+    def runner(**kwargs: Any) -> dict[str, Any]:
+        kwargs["on_artifact"](artifact)
+        return {
+            "summary": {},
+            "charts": [],
+            "message": None,
+            "artifacts": [dict(artifact)],
+        }
+
+    result = wiring.with_analytics_store(runner)(
+        experiment="volume",
+        token="t",
+        params={},
+        sample={},
+        on_artifact=seen.append,
+    )
+
+    assert result["artifacts"] == [artifact]
+    assert seen == [artifact]
 
 
 def test_wrapper_keeps_the_artifact_callback_in_its_signature() -> None:
@@ -79,6 +115,7 @@ def test_wrapper_keeps_the_artifact_callback_in_its_signature() -> None:
 
     assert "on_artifact" in parameters
     assert "on_sample" not in parameters
+    assert "results_dir" in parameters
     assert wrapped.__name__ == "runner"
 
 

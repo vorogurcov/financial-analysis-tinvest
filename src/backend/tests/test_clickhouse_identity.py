@@ -100,5 +100,7 @@ def test_return_jump_is_not_part_of_the_identity(make_bundle) -> None:
         return_jump=0.9,
         refresh=False,
         tickers=("AAA",),
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 31),
     )
     assert sample_content_id(_replace(bundle, key=other_key)) == sample_content_id(bundle)

@@ -59,8 +59,10 @@ class SampleCache:
                     return cached
 
         logger.info(
-            "Building research sample as_of=%s min_bars=%s n_tickers=%s refresh=%s",
+            "Building research sample as_of=%s start=%s end=%s min_bars=%s n_tickers=%s refresh=%s",
             key.as_of,
+            key.start,
+            key.end,
             key.min_bars,
             len(key.tickers),
             key.refresh,

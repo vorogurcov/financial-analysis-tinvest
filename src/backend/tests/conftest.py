@@ -114,6 +114,8 @@ def make_bundle() -> Callable[..., object]:
                 return_jump=0.5,
                 refresh=False,
                 tickers=("AAA", "BBB", "CCC"),
+                start=date(2024, 1, 1),
+                end=date(2024, 1, 12),
             ),
             universe=UniverseFrame.blank(),
             panel=PanelFrame.build(panel),

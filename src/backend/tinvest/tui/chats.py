@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 #: Kinds rendered by the transcript. ``table`` carries ``data["rows"]``.
 ENTRY_KINDS = frozenset(
-    {"command", "note", "info", "warn", "error", "experiment", "run", "table"}
+    {"command", "note", "info", "warn", "error", "experiment", "run", "table", "link"}
 )
 
 
@@ -274,6 +274,68 @@ class ChatController:
         self.current.updated_at = utc_now()
         self._persist()
         return entry
+
+    def _load_for_update(self, chat_id: str) -> Chat | None:
+        if self.current is not None and self.current.id == chat_id:
+            return self.current
+        return self.store.load(chat_id)
+
+    def add_to(self, chat_id: str, entry: ChatEntry) -> bool:
+        """Append an entry to the owning chat, open or closed."""
+        if not chat_id:
+            return False
+        chat = self._load_for_update(chat_id)
+        if chat is None:
+            return False
+        chat.entries.append(entry)
+        chat.updated_at = utc_now()
+        if self.current is not None and chat.id == self.current.id:
+            self._persist()
+        else:
+            self._save(chat)
+        return True
+
+    def ensure_link_entry(self, chat_id: str, run: Any) -> bool:
+        """Idempotently add the results-folder link entry for one finished run.
+
+        The source of truth is ``run.artifacts``: only the latest ``real_charts``
+        artifact with ``status`` written/partial and non-empty ``files`` creates
+        a link. The entry belongs to the run owner chat, not the currently open
+        one, and is persisted even when that chat is closed.
+        """
+        if not chat_id:
+            return False
+        artifacts = list(getattr(run, "artifacts", None) or [])
+        artifact: dict[str, Any] | None = None
+        for item in reversed(artifacts):
+            if isinstance(item, dict) and item.get("kind") == "real_charts":
+                artifact = item
+                break
+        if artifact is None or artifact.get("status") not in {"written", "partial"}:
+            return False
+        files = [str(name) for name in (artifact.get("files") or []) if name]
+        path = str(artifact.get("path") or "").strip()
+        if not files or not path:
+            return False
+        chat = self._load_for_update(chat_id)
+        if chat is None:
+            return False
+        if any(entry.kind == "link" and entry.run_id == run.id for entry in chat.entries):
+            return False
+        entry = ChatEntry(
+            kind="link",
+            ts=iso(utc_now()) or "",
+            run_id=run.id,
+            text=f"Графики сохранены: {len(files)} PNG",
+            data={"path": path, "files": files},
+        )
+        chat.entries.append(entry)
+        chat.updated_at = utc_now()
+        if self.current is not None and chat.id == self.current.id:
+            self._persist()
+        else:
+            self._save(chat)
+        return True
 
     def remember_command(self, line: str) -> None:
         if self.current is None:

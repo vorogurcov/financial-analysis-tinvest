@@ -1,51 +1,63 @@
 """Incremental collection of daily candles into ClickHouse.
 
-The collection window is a constant, not a user parameter. ``MARKET_HISTORY_DAYS
-= 730`` is the *minimum* amount of history downloaded for a ticker that has no
-rows yet (and the window of an explicit ``refresh``); an existing ticker only
-tops up the tail. Stored history is never deleted or narrowed: the panel and
-every evaluation read everything ``candles_daily`` holds.
+The collection window is the selected research period ``[start, end]``: its
+inclusive Moscow-day bounds become ``lo, hi = period_bounds(start, end)``. The
+default period is ``end - 730 days`` (see :mod:`tinvest.execution.period`), and
+``MARKET_HISTORY_DAYS`` stays as the public name of that default window.
 
 Policy for one ticker, by the state of ``candles_daily``:
 
-==============  =========  =========  =========================  =============
-stored rows     refresh    mode       API window                 allow_empty
-==============  =========  =========  =========================  =============
-none            any        initial    ``[now - 730d, now]``      no
-some            false      topup      ``[max_time, now]``        yes
-some            true       refresh    ``[now - 730d, now]``      no
-==============  =========  =========  =========================  =============
+=============  =========  ==========  ==========================  ==============
+stored rows     refresh    mode        API window                  allow_empty
+=============  =========  ==========  ==========================  ==============
+none            any        initial     ``[lo, hi]``                no
+some            true       refresh     ``[lo, hi]``                no
+some            false      backfill    ``[lo, hi]``                yes
+some            false      topup       ``[max_time, hi]``          yes
+some            false      covered     no API call                 —
+=============  =========  ==========  ==========================  ==============
+
+``covered`` is only reached when the stored range strictly covers ``[lo, hi]``
+(``min_time <= lo`` and ``max_time >= hi``). Candles exist only on trading
+days, so a weekend/holiday boundary makes ``min_time > lo`` or ``max_time < hi``
+remain true and the next run pays a cheap empty ``backfill``/``topup`` with
+``allow_empty=True``. That is honest and acceptable; no separate coverage table
+is invented.
 
 The top-up starts at ``max_time``, not after it: the last bar of a previous
 sweep may have been unfinished, and the upsert replaces it with the final
 version. Today's unfinished bar is stored raw and dropped by ``clean_ohlcv``
 when the panel is assembled, exactly like the file-based world.
 
-A failed top-up is not fatal when history exists ("degraded" mode): the ticker
-stays in the panel on what it already has and the failure goes to the journal.
-Only a ticker with no rows at all is excluded with ``fetch_error``.
+Stored history is never deleted or narrowed: ``refresh`` only re-fetches the
+selected window and upserts it; rows outside the window stay untouched.
+
+A failed top-up/backfill is not fatal when history exists ("degraded" mode):
+the ticker stays in the panel on what it already has and the failure goes to
+the journal. Only a ticker with no rows at all is excluded with ``fetch_error``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import time
 from typing import Any, Final
 
 from tinvest.clickhouse.candles import CandleState, candle_state, write_candles_daily
 from tinvest.client import CandleFrame, FetchConfig, fetch_candles
 from tinvest.common.cancel import RunCancelled, check_cancel
+from tinvest.execution.period import DEFAULT_WINDOW_DAYS, period_bounds
 from tinvest.research.universe import BETWEEN_INSTRUMENTS_S, RETRY_PAUSES_S
 
-#: Minimum history downloaded for a ticker with no stored rows: two years.
-#: Public holidays make ~500 trading bars out of 730 calendar days, comfortably
-#: above the default ``min_bars=252``.
-MARKET_HISTORY_DAYS: Final = 730
+#: Default download window: two years. Public legacy name of ``DEFAULT_WINDOW_DAYS``.
+MARKET_HISTORY_DAYS: Final = DEFAULT_WINDOW_DAYS
 
 MODE_INITIAL: Final = "initial"
 MODE_TOPUP: Final = "topup"
+MODE_BACKFILL: Final = "backfill"
 MODE_REFRESH: Final = "refresh"
+MODE_COVERED: Final = "covered"
 
 #: Indirection so tests can record pauses without patching the ``time`` module.
 _sleep = time.sleep
@@ -72,11 +84,24 @@ def ingest_ticker(
     figi: str,
     class_code: str,
     refresh: bool,
+    start: date,
+    end: date,
 ) -> IngestResult:
     """Bring one ticker up to date; never raises except ``RunCancelled``."""
     state = candle_state(client, ticker, class_code=class_code)
-    mode, window_start, window_end = _plan(state, refresh=refresh)
-    allow_empty = mode == MODE_TOPUP
+    lo, hi = period_bounds(start, end)
+    mode, window_start, window_end = _plan(state, refresh=refresh, start=start, end=end)
+    if mode == MODE_COVERED:
+        return IngestResult(
+            ticker=str(ticker),
+            mode=mode,
+            n_fetched=0,
+            n_total=state.n_rows,
+            window_start=None,
+            window_end=None,
+            error=None,
+        )
+    allow_empty = mode in {MODE_TOPUP, MODE_BACKFILL}
 
     try:
         frame = _fetch_with_retries(
@@ -85,6 +110,7 @@ def ingest_ticker(
             figi=figi,
             class_code=class_code,
             since=window_start,
+            until=window_end if window_end is not None else hi,
             allow_empty=allow_empty,
         )
     except RunCancelled:
@@ -124,16 +150,33 @@ def ingest_ticker(
 
 
 def _plan(
-    state: CandleState, *, refresh: bool
-) -> tuple[str, datetime | None, datetime]:
+    state: CandleState,
+    *,
+    refresh: bool,
+    start: date,
+    end: date,
+) -> tuple[str, datetime | None, datetime | None]:
     """Decide the mode and the API window from the stored state."""
-    window_end = datetime.now(timezone.utc)
-    full_window = window_end - timedelta(days=MARKET_HISTORY_DAYS)
-    if state.n_rows == 0 or state.max_time is None:
-        return MODE_INITIAL, full_window, window_end
+    lo, hi = period_bounds(start, end)
+    if state.n_rows == 0 or state.min_time is None or state.max_time is None:
+        return MODE_INITIAL, lo, hi
+    min_time = _utc(state.min_time)
+    max_time = _utc(state.max_time)
     if refresh:
-        return MODE_REFRESH, full_window, window_end
-    return MODE_TOPUP, state.max_time, window_end
+        return MODE_REFRESH, lo, hi
+    if min_time > lo:
+        # One fetch of the full window covers both the missing head and tail;
+        # the upsert is idempotent for the already stored overlap.
+        return MODE_BACKFILL, lo, hi
+    if max_time < hi:
+        return MODE_TOPUP, max_time, hi
+    return MODE_COVERED, None, None
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _fetch_with_retries(
@@ -143,6 +186,7 @@ def _fetch_with_retries(
     figi: str,
     class_code: str,
     since: datetime | None,
+    until: datetime | None,
     allow_empty: bool,
 ) -> CandleFrame:
     last_error: Exception | None = None
@@ -155,6 +199,7 @@ def _fetch_with_retries(
                 FetchConfig(ticker=ticker, class_code=class_code, figi=figi or None),
                 allow_empty=allow_empty,
                 since=since,
+                until=until,
             )
         except RunCancelled:
             raise
@@ -171,7 +216,7 @@ def _failed(
     state: CandleState,
     mode: str,
     window_start: datetime | None,
-    window_end: datetime,
+    window_end: datetime | None,
     exc: Exception,
 ) -> IngestResult:
     return IngestResult(
@@ -187,6 +232,8 @@ def _failed(
 
 __all__ = [
     "MARKET_HISTORY_DAYS",
+    "MODE_BACKFILL",
+    "MODE_COVERED",
     "MODE_INITIAL",
     "MODE_REFRESH",
     "MODE_TOPUP",

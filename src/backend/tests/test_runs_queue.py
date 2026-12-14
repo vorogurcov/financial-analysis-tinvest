@@ -262,7 +262,7 @@ def test_run_chat_id_survives_roundtrip_and_old_json() -> None:
         chat_id="chat-42",
     )
     payload = run.to_dict()
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["chat_id"] == "chat-42"
     assert Run.from_dict(payload).chat_id == "chat-42"
 

@@ -17,7 +17,7 @@ independent.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 import time
@@ -444,6 +444,8 @@ def test_panel_built_from_candles_survives_read_back(ch: ClickHouseSettings) -> 
             return_jump=0.5,
             refresh=False,
             tickers=tickers,
+            start=date(2030, 1, 1),
+            end=date(2030, 1, 31),
         ),
         universe=catalog,
         panel=panel,
@@ -525,7 +527,7 @@ def test_cold_start_builds_everything_without_market_files(
     monkeypatch.setattr(
         ingest_module,
         "fetch_candles",
-        lambda token, config, *, allow_empty, since: frames[str(config.ticker)],
+        lambda token, config, *, allow_empty, since, until=None: frames[str(config.ticker)],
     )
     monkeypatch.setattr(ingest_module, "_sleep", lambda seconds: None)
     monkeypatch.chdir(tmp_path)
@@ -539,6 +541,8 @@ def test_cold_start_builds_everything_without_market_files(
             return_jump=0.5,
             refresh=False,
             tickers=tickers,
+            start=moscow_today() - timedelta(days=730),
+            end=moscow_today(),
         ),
     )
 

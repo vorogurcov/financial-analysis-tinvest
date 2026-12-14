@@ -126,7 +126,7 @@ def _market_store_path(tmp_path, monkeypatch) -> tuple[object, object, pd.DataFr
     monkeypatch.setattr(
         service_module,
         "read_candles_bulk",
-        lambda client, tickers, *, class_code: {
+        lambda client, tickers, *, class_code, start=None, end=None: {
             str(ticker): frames[str(ticker)] for ticker in tickers
         },
     )
@@ -173,6 +173,8 @@ def test_sample_id_survives_the_read_back_normalization(tmp_path, monkeypatch) -
             return_jump=0.5,
             refresh=False,
             tickers=TICKERS,
+            start=date(2020, 1, 1),
+            end=date(2024, 6, 1),
         ),
         universe=_catalog(),
         panel=panel,

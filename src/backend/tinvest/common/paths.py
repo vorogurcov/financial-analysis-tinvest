@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,3 +28,9 @@ def default_output_dir() -> Path:
     """``src/backend/tinvest/results/DD_MM_YYYY_HH_MM`` in Saint Petersburg time."""
     stamp = datetime.now(SPB).strftime("%d_%m_%Y_%H_%M")
     return results_root() / stamp
+
+
+def launch_results_root() -> Path:
+    """Root of real-chart results for this launch: ``cwd/results`` or env."""
+    raw = os.getenv("TINVEST_RESULTS_DIR", "").strip()
+    return (Path(raw) if raw else Path.cwd() / "results").resolve()

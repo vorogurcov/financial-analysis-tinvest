@@ -131,6 +131,45 @@ def experiment_widget(entry: ChatEntry, index: int | None = None) -> TranscriptE
     )
 
 
+class LinkEntry(TranscriptEntry):
+    """A clickable results-folder link; click copies the folder path."""
+
+    def __init__(
+        self,
+        renderable: RenderableType = "",
+        *,
+        path: str | None = None,
+        entry_index: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(renderable, entry_index=entry_index, kind="link", **kwargs)
+        self.path = path
+
+    def on_click(self, event: Any) -> None:
+        stop = getattr(event, "stop", None)
+        if callable(stop):
+            stop()
+        if not self.path:
+            return
+        copier = getattr(self.app, "copy_results_path", None)
+        if callable(copier):
+            copier(self.path)
+
+
+def link_widget(entry: ChatEntry, index: int | None = None) -> LinkEntry:
+    data = entry.data or {}
+    path = str(data.get("path") or "")
+    files = list(data.get("files") or [])
+    title = entry.text or f"Графики сохранены: {len(files)} PNG"
+    text = Text()
+    text.append("📁 ")
+    text.append(title)
+    if path:
+        text.append("\n")
+        text.append(path, style="underline cyan")
+    return LinkEntry(text, path=path or None, entry_index=index)
+
+
 def run_placeholder_widget(entry: ChatEntry, index: int | None = None) -> TranscriptEntry:
     run_id = (entry.run_id or "")[:8]
     text = Text.assemble(

@@ -8,10 +8,19 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 import time
 from typing import Any
 
 from tinvest.common.cancel import CancelToken
+from tinvest.execution.figures import (
+    append_message,
+    chart_artifact,
+    chart_warning,
+    figure_files,
+    remove_empty_dir,
+)
+from tinvest.execution.period import resolve_period
 from tinvest.portfolios.models import portfolio_from_sample
 
 logger = logging.getLogger(__name__)
@@ -25,6 +34,8 @@ def demo_run_experiment(
     sample: dict[str, Any] | None,
     on_phase=None,
     cancel: CancelToken | None = None,
+    on_artifact=None,
+    results_dir: Path | None = None,
 ) -> dict[str, Any]:
     del token, params
     if cancel is not None:
@@ -47,17 +58,58 @@ def demo_run_experiment(
     summary = payload.get("summary")
     if isinstance(summary, dict) and "n_tickers" in summary:
         payload["summary"] = {**summary, "n_tickers": n_tickers}
+    period = None
+    try:
+        start, end = resolve_period(sample or {})
+        period = {"start": start.isoformat(), "end": end.isoformat()}
+    except ValueError:
+        period = None
     payload["sample_meta"] = {
         "fingerprint": "sha256:demo",
         "n_tickers": n_tickers,
         "n_rows": n_tickers * 720,
         "start": "2023-01-03T00:00:00+00:00",
         "end": "2025-12-01T00:00:00+00:00",
+        "period": period,
         "portfolio": portfolio,
         "missing_tickers": [],
         "excluded": {},
     }
+    if results_dir is not None:
+        _save_demo_charts(payload, Path(results_dir), on_artifact, cancel)
     return payload
+
+
+def _save_demo_charts(
+    payload: dict[str, Any],
+    out_dir: Path,
+    on_artifact,
+    cancel: CancelToken | None,
+) -> None:
+    error_text: str | None = None
+    try:
+        # Lazy import: --demo without saving must not import matplotlib.
+        from tinvest.charts.export import export_charts
+
+        files = export_charts(list(payload.get("charts") or []), out_dir)
+    except Exception as exc:  # noqa: BLE001 — run stays DONE with a warning
+        logger.exception("Demo: failed to export charts to %s", out_dir)
+        error_text = str(exc) or exc.__class__.__name__
+        files = figure_files(out_dir)
+        if not files:
+            remove_empty_dir(out_dir)
+        status = "partial" if files else "error"
+    else:
+        status = "written" if files else "empty"
+    if cancel is not None:
+        cancel.check()
+    warning = chart_warning(status, n_files=len(files), error=error_text)
+    if warning:
+        append_message(payload, warning)
+    artifact = chart_artifact(out_dir, status=status, files=files, error=error_text)
+    if on_artifact is not None:
+        on_artifact(dict(artifact))
+    payload.setdefault("artifacts", []).append(dict(artifact))
 
 
 def _sleep(seconds: float, cancel: CancelToken | None) -> None:

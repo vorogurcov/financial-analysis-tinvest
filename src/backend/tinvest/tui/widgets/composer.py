@@ -33,6 +33,7 @@ class Composer(Input):
         self.command_history: list[str] = []
         self._history_index = 0
         self._draft = ""
+        self._history_echo: str | None = None
 
     async def _on_key(self, event: events.Key) -> None:
         """Handle keys Textual drops for single-character app bindings.
@@ -58,10 +59,25 @@ class Composer(Input):
         self.command_history = list(lines)
         self._history_index = len(self.command_history)
         self._draft = ""
+        self._history_echo = None
 
     def reset_history_cursor(self) -> None:
         self._history_index = len(self.command_history)
         self._draft = self.value
+        self._history_echo = None
+
+    def _apply_history_value(self, value: str) -> None:
+        if value != self.value:
+            self._history_echo = value
+            self.value = value
+        self.cursor_position = len(value)
+
+    def consume_history_echo(self, value: str) -> bool:
+        """Return True for the Input.Changed event caused by history recall."""
+        if self._history_echo is not None and self._history_echo == value:
+            self._history_echo = None
+            return True
+        return False
 
     def history_previous(self) -> bool:
         if not self.command_history:
@@ -70,8 +86,7 @@ class Composer(Input):
             self._draft = self.value
         if self._history_index > 0:
             self._history_index -= 1
-            self.value = self.command_history[self._history_index]
-            self.cursor_position = len(self.value)
+            self._apply_history_value(self.command_history[self._history_index])
             return True
         return False
 
@@ -80,11 +95,10 @@ class Composer(Input):
             return False
         if self._history_index < len(self.command_history) - 1:
             self._history_index += 1
-            self.value = self.command_history[self._history_index]
+            self._apply_history_value(self.command_history[self._history_index])
         elif self._history_index == len(self.command_history) - 1:
             self._history_index = len(self.command_history)
-            self.value = self._draft
+            self._apply_history_value(self._draft)
         else:
             return False
-        self.cursor_position = len(self.value)
         return True

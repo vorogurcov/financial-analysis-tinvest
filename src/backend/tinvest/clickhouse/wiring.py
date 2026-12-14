@@ -24,7 +24,7 @@ RunnerFn = Callable[..., dict[str, Any]]
 
 
 def with_analytics_store(runner: RunnerFn) -> RunnerFn:
-    """Wrap a runner so the artifacts of the built sample reach the run record."""
+    """Wrap a runner so sample and chart artifacts reach the run record once."""
 
     def wrapped(
         *,
@@ -35,17 +35,19 @@ def with_analytics_store(runner: RunnerFn) -> RunnerFn:
         on_phase: Callable[[str], None] | None = None,
         cancel: CancelToken | None = None,
         on_artifact: Callable[[dict[str, Any]], None] | None = None,
+        results_dir: Any = None,
     ) -> dict[str, Any]:
         artifacts: list[dict[str, Any]] = []
 
-        def record(artifact: dict[str, Any]) -> None:
-            artifacts.append(artifact)
+        def emit(artifact: dict[str, Any]) -> None:
+            item = dict(artifact)
+            artifacts.append(item)
             if on_artifact is not None:
-                on_artifact(artifact)
+                on_artifact(dict(item))
 
         def on_sample(bundle: SampleBundle) -> None:
             for artifact in bundle.artifacts or []:
-                record(dict(artifact))
+                emit(dict(artifact))
 
         result = runner(
             experiment=experiment,
@@ -55,14 +57,20 @@ def with_analytics_store(runner: RunnerFn) -> RunnerFn:
             on_phase=on_phase,
             cancel=cancel,
             on_sample=on_sample,
+            on_artifact=emit,
+            results_dir=results_dir,
         )
-        if artifacts:
-            result.setdefault("artifacts", []).extend(artifacts)
+        reported = list(result.get("artifacts") or [])
+        for item in artifacts:
+            if item not in reported:
+                reported.append(item)
+        if reported:
+            result["artifacts"] = reported
         return result
 
     # Deliberately not functools.wraps: it sets __wrapped__ and makes
     # inspect.signature() return the inner runner's signature, which lacks
-    # on_artifact, so RunService would drop the live artifact callback.
+    # on_artifact/results_dir, so RunService would drop the live callbacks.
     wrapped.__name__ = getattr(runner, "__name__", "wrapped")
     wrapped.__qualname__ = getattr(runner, "__qualname__", "wrapped")
     wrapped.__doc__ = getattr(runner, "__doc__", None)
