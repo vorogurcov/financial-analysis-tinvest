@@ -81,7 +81,7 @@ def test_complete_commands_and_arguments() -> None:
 
     modes = complete_line("/settings output ", experiments=experiments)
     assert modes is not None
-    assert [item.value for item in modes.items] == ["data", "charts"]
+    assert [item.value for item in modes.items] == ["data", "charts", "save"]
 
     assert complete_line("not a command", experiments=experiments) is None
 
@@ -103,7 +103,7 @@ def test_experiment_suggestions_keep_description() -> None:
 
 def test_catalog_has_output_modes_and_correlation_fields() -> None:
     for experiment in EXPERIMENTS:
-        assert experiment["output_modes"] == ("data", "charts")
+        assert experiment["output_modes"] == ("data", "charts", "save")
     correlation = get_experiment("correlation")
     assert correlation is not None
     fields = {field["name"]: field for field in correlation["fields"]}
@@ -162,6 +162,23 @@ def test_settings_roundtrip_and_invalid_output_mode(tmp_path) -> None:
         encoding="utf-8",
     )
     assert store.load().output_mode == "data"
+
+    # Legacy files with the old independent save flag fold into one mode.
+    (tmp_path / "tui.json").write_text(
+        json.dumps({"theme": "dark", "output_mode": "data", "save_real_charts": True}),
+        encoding="utf-8",
+    )
+    assert store.load().output_mode == "save"
+    (tmp_path / "tui.json").write_text(
+        json.dumps({"theme": "dark", "output_mode": "data", "save_real_charts": False}),
+        encoding="utf-8",
+    )
+    assert store.load().output_mode == "data"
+    (tmp_path / "tui.json").write_text(
+        json.dumps({"theme": "dark", "output_mode": "charts", "save_real_charts": True}),
+        encoding="utf-8",
+    )
+    assert store.load().output_mode == "charts"
 
 
 def _chat(chat_id: str, name: str, *, minutes: int = 0) -> Chat:

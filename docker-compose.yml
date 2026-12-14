@@ -81,6 +81,9 @@ services:
       # контейнера. Рыночные данные (свечи, каталог, панель) живут только в
       # ClickHouse и в файлах больше не пишутся.
       - ./src/backend/data:/app/data
+      # Сохранённые PNG-графики прогонов. Путь в artifact — контейнерный
+      # (/app/results/...), на хосте смотреть в ./results.
+      - ./results:/app/results
     depends_on:
       db:
         condition: service_healthy

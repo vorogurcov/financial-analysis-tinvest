@@ -43,6 +43,7 @@ from tinvest.clickhouse.publish import publish_sample
 from tinvest.clickhouse.reader import count_rows, is_published, read_market, read_panel
 from tinvest.common.cancel import RunCancelled, check_cancel
 from tinvest.execution.model import SampleBundle, SampleKey
+from tinvest.execution.period import period_bounds
 from tinvest.market.ingest import ingest_ticker
 from tinvest.research.panel import (
     PanelFrame,
@@ -151,6 +152,8 @@ class MarketService:
             universe,
             return_jump=key.return_jump,
             today=today,
+            start=key.start,
+            end=key.end,
         )
         market = equal_weight_market(panel)
 
@@ -222,6 +225,8 @@ class MarketService:
                 figi=str(card["figi"]),
                 class_code=str(card["class_code"]),
                 refresh=key.refresh,
+                start=key.start,
+                end=key.end,
             )
             if result.error is None:
                 continue
@@ -251,7 +256,14 @@ class MarketService:
         tickers = [str(card["ticker"]) for card in cards]
         # One SQL read for the whole portfolio: the catalog then describes the
         # rows stored in ClickHouse, not an in-memory mix of downloads.
-        frames = read_candles_bulk(client, tickers, class_code=DEFAULT_CLASS_CODE)
+        lo, hi = period_bounds(key.start, key.end)
+        frames = read_candles_bulk(
+            client,
+            tickers,
+            class_code=DEFAULT_CLASS_CODE,
+            start=lo,
+            end=hi,
+        )
 
         evaluations: list[CandidateEval] = []
         for card in cards:
@@ -259,7 +271,7 @@ class MarketService:
             if reasons.get(ticker) == EXCLUDE_FETCH_ERROR:
                 continue
             cleaned = clean_ohlcv(
-                pd.DataFrame(frames.get(ticker, CandleFrame.blank())),
+                _clip_candles(frames.get(ticker, CandleFrame.blank()), lo, hi),
                 today=today,
             )
             evaluations.append(
@@ -296,6 +308,8 @@ class MarketService:
         *,
         return_jump: float,
         today: date,
+        start: date | None = None,
+        end: date | None = None,
     ) -> tuple[PanelFrame, pd.DataFrame]:
         """Assemble the long panel for the included tickers, without any CSV."""
         if universe.empty:
@@ -303,14 +317,22 @@ class MarketService:
 
         included = universe.loc[universe["included"].astype(bool)]
         tickers = [str(ticker) for ticker in included["ticker"]]
-        frames = read_candles_bulk(client, tickers, class_code=DEFAULT_CLASS_CODE)
+        bounds = period_bounds(start, end) if start is not None and end is not None else (None, None)
+        lo, hi = bounds
+        frames = read_candles_bulk(
+            client,
+            tickers,
+            class_code=DEFAULT_CLASS_CODE,
+            start=lo,
+            end=hi,
+        )
 
         panels: list[pd.DataFrame] = []
         dropped_parts: list[pd.DataFrame] = []
         for row in included.itertuples(index=False):
             check_cancel()
             cleaned = clean_ohlcv(
-                pd.DataFrame(frames.get(str(row.ticker), CandleFrame.blank())),
+                _clip_candles(frames.get(str(row.ticker), CandleFrame.blank()), lo, hi),
                 today=today,
             )
             part, dropped = _ticker_panel_rows(
@@ -346,6 +368,24 @@ class MarketService:
         if not dropped_frame.empty:
             dropped_frame["time"] = pd.to_datetime(dropped_frame["time"], utc=True)
         return PanelFrame.build(frame), dropped_frame
+
+
+def _clip_candles(
+    frame: Any,
+    lo: Any,
+    hi: Any,
+) -> pd.DataFrame:
+    """Keep only rows inside the inclusive bounds when bounds are given."""
+    data = pd.DataFrame(frame)
+    if data.empty or (lo is None and hi is None):
+        return data
+    times = pd.to_datetime(data["time"], utc=True)
+    mask = pd.Series(True, index=data.index)
+    if lo is not None:
+        mask &= times >= lo
+    if hi is not None:
+        mask &= times <= hi
+    return data.loc[mask].reset_index(drop=True)
 
 
 def _catalog_frame(

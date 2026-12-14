@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 
+os.environ.setdefault("MPLBACKEND", "Agg")
+
 from dotenv import load_dotenv
 
 from tinvest.common.paths import project_root
@@ -48,10 +50,9 @@ def build_service(
     """
     directory = Path(runs_dir_path) if runs_dir_path is not None else runs_dir()
     state_dir = directory.parent
-    if not demo:
-        # Resolve TINVEST_RUN_STORE / TINVEST_DATABASE_URL from .env as well as
-        # from the process environment.
-        load_env()
+    # Resolve TINVEST_RUN_STORE / TINVEST_RESULTS_DIR from .env as well as
+    # from the process environment, including --demo.
+    load_env()
     effective_kind = "file" if demo else store_kind
     store = build_run_store(
         kind=effective_kind,

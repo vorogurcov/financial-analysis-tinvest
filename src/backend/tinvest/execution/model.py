@@ -46,6 +46,8 @@ class SampleKey:
     return_jump: float
     refresh: bool
     tickers: tuple[str, ...]
+    start: date
+    end: date
 
 
 @dataclass
@@ -83,12 +85,17 @@ def sample_meta(bundle: SampleBundle) -> dict[str, Any]:
         f"|{end.isoformat() if pd.notna(end) else ''}"
         f"|{len(panel)}".encode("utf-8")
     )
+    key = getattr(bundle, "key", None)
+    period: dict[str, str] | None = None
+    if key is not None and hasattr(key, "start") and hasattr(key, "end"):
+        period = {"start": key.start.isoformat(), "end": key.end.isoformat()}
     return {
         "fingerprint": f"sha256:{digest.hexdigest()[:16]}",
         "n_tickers": len(tickers),
         "n_rows": int(len(panel)),
         "start": start.isoformat() if pd.notna(start) else None,
         "end": end.isoformat() if pd.notna(end) else None,
+        "period": period,
     }
 
 

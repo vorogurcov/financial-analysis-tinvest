@@ -145,21 +145,38 @@ def read_candles_bulk(
     tickers: Sequence[str],
     *,
     class_code: str = DEFAULT_CLASS_CODE,
+    start: datetime | None = None,
+    end: datetime | None = None,
 ) -> dict[str, CandleFrame]:
     """Read many tickers in one query, grouped by ticker.
 
     One query per portfolio instead of one per ticker: the catalog and the panel
     are assembled from exactly the rows ClickHouse holds, not from an in-memory
-    mixture of fresh downloads and old files.
+    mixture of fresh downloads and old files. ``start``/``end`` bound the
+    inclusive ``time`` range; when both are ``None`` the whole history is read
+    and the SQL/parameters are unchanged from the historical query.
     """
     wanted = [str(ticker) for ticker in tickers]
     if not wanted:
         return {}
-    frame = query_df(
-        client,
-        _SELECT_BULK,
-        {"tickers": wanted, "class_code": str(class_code)},
-    )
+    conditions: list[str] = []
+    parameters: dict[str, Any] = {
+        "tickers": wanted,
+        "class_code": str(class_code),
+    }
+    if start is not None:
+        conditions.append("time >= {start:DateTime64(3)}")
+        parameters["start"] = utc(start)
+    if end is not None:
+        conditions.append("time <= {end:DateTime64(3)}")
+        parameters["end"] = utc(end)
+    sql = _SELECT_BULK
+    if conditions:
+        sql = sql.replace(
+            "ORDER BY ticker, time",
+            f"AND {' AND '.join(conditions)}\nORDER BY ticker, time",
+        )
+    frame = query_df(client, sql, parameters)
     if frame.empty:
         return {}
     grouped: dict[str, CandleFrame] = {}

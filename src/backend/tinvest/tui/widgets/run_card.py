@@ -208,13 +208,14 @@ class RunCard(Static):
             if self._show_charts():
                 parts.extend(self._charts(width))
             elif self.show_charts_hint:
-                parts.append(
-                    Text(
-                        "Графики скрыты (режим data). /charts — показать, "
-                        "/settings output charts — всегда показывать.",
-                        style="dim",
-                    )
+                hint = (
+                    "Графики сохраняются в папку (ссылка в чате). /charts — "
+                    "показать в TUI, /settings — изменить режим."
+                    if self.output_mode == "save"
+                    else "Графики скрыты (режим data). /charts — показать, "
+                    "/settings output charts — всегда показывать."
                 )
+                parts.append(Text(hint, style="dim"))
         return Group(*parts)
 
     def _show_charts(self) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import difflib
 import math
 from typing import Any
@@ -12,6 +13,7 @@ from tinvest.catalog import (
     get_experiment,
     sample_defaults,
 )
+from tinvest.execution.period import parse_date
 
 
 def parse_field(spec: dict[str, Any], raw: str) -> tuple[Any, str | None]:
@@ -28,6 +30,10 @@ def parse_field(spec: dict[str, Any], raw: str) -> tuple[Any, str | None]:
     required = bool(spec.get("required", True))
 
     if not text:
+        if field_type == "date":
+            if not required:
+                return None, None
+            return None, f"{label}: значение обязательно"
         if not required:
             if field_type == "string":
                 return "", None
@@ -38,6 +44,12 @@ def parse_field(spec: dict[str, Any], raw: str) -> tuple[Any, str | None]:
             return spec["default"], None
         return None, f"{label}: значение обязательно"
 
+    if field_type == "date":
+        try:
+            value = parse_date(text).isoformat()
+        except ValueError as exc:
+            return None, str(exc)
+        return value, None
     if field_type == "integer":
         try:
             value: Any = int(text)
@@ -99,16 +111,7 @@ def field_by_name(experiment_id: str, name: str) -> dict[str, Any] | None:
 def sample_field_by_name(name: str) -> dict[str, Any] | None:
     for field in SAMPLE_FIELDS:
         if field.name == name:
-            return {
-                "name": field.name,
-                "label": field.label,
-                "type": field.type,
-                "default": field.default,
-                "min": field.min,
-                "max": field.max,
-                "step": field.step,
-                "required": field.required,
-            }
+            return asdict(field)
     return None
 
 

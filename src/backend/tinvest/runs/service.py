@@ -22,7 +22,9 @@ from typing import Any
 from uuid import uuid4
 
 from tinvest.common.cancel import CancelToken, RunCancelled, cancel_scope
-from tinvest.common.paths import project_root
+from tinvest.common.paths import launch_results_root, project_root
+from tinvest.execution.figures import results_dir_for
+from tinvest.execution.period import resolve_period
 from tinvest.runs.metadata import GitInfo, read_git_info
 from tinvest.runs.models import (
     ACTIVE_STATUSES,
@@ -44,7 +46,7 @@ RunnerFn = Callable[..., dict[str, Any]]
 #: Callback arguments a runner may simply not support. They are stripped from
 #: the call when the runner's signature neither declares them nor accepts
 #: ``**kwargs``, so third-party runners written before these hooks keep working.
-_OPTIONAL_KWARGS = ("cancel", "on_artifact")
+_OPTIONAL_KWARGS = ("cancel", "on_artifact", "results_dir")
 
 
 class RunService:
@@ -68,6 +70,7 @@ class RunService:
         root: Path | None = None,
         git_reader: Callable[[Path], GitInfo] = read_git_info,
         token_provider: Callable[[], str] | None = None,
+        results_root: Path | None = None,
     ) -> None:
         if runner is not None and runners is not None:
             raise TypeError("Pass either runner= or runners=, not both")
@@ -81,6 +84,12 @@ class RunService:
         self._runners: dict[str, RunnerFn] = dict(runners)
         self._mode = mode
         self._root = Path(root) if root is not None else project_root()
+        # Fixed when injected (tests); otherwise resolved lazily so .env loaded
+        # by create_app/build_service is respected even for the API module-level
+        # service instance.
+        self._results_root: Path | None = (
+            Path(results_root) if results_root is not None else None
+        )
         self._git_reader = git_reader
         # A queued run that survived a restart has lost its in-memory token, so
         # the queue asks this provider instead of persisting a secret to disk.
@@ -102,6 +111,13 @@ class RunService:
         """The backing store; the API uses it to pick an error policy."""
         return self._store
 
+    @property
+    def results_root(self) -> Path:
+        """Configured or lazily resolved root of saved real charts."""
+        if self._results_root is None:
+            self._results_root = launch_results_root()
+        return self._results_root
+
     def start(
         self,
         *,
@@ -111,6 +127,8 @@ class RunService:
         sample: dict[str, Any] | None,
         mode: str | None = None,
         chat_id: str | None = None,
+        save_charts: bool = True,
+        session_name: str | None = None,
     ) -> Run:
         """Create a run and let the queue start it when a slot is free."""
         run = self.enqueue(
@@ -120,6 +138,8 @@ class RunService:
             sample=sample,
             mode=mode,
             chat_id=chat_id,
+            save_charts=save_charts,
+            session_name=session_name,
         )
         self.advance()
         return run
@@ -133,6 +153,8 @@ class RunService:
         sample: dict[str, Any] | None,
         mode: str | None = None,
         chat_id: str | None = None,
+        save_charts: bool = True,
+        session_name: str | None = None,
     ) -> Run:
         """Persist a ``queued`` run without starting anything.
 
@@ -145,6 +167,17 @@ class RunService:
                 f"Run mode {selected!r} is not configured; available: "
                 f"{', '.join(sorted(self._runners))}"
             )
+        sample_payload: dict[str, Any] | None = None
+        if sample is not None:
+            # Single normalization point for TUI, API and future MCP: concrete
+            # dates are persisted so a queued run is reproducible after restart.
+            sample_payload = dict(sample)
+            start, end = resolve_period(sample_payload)
+            sample_payload["start_date"] = start.isoformat()
+            sample_payload["end_date"] = end.isoformat()
+        clean_session_name = (
+            str(session_name).strip() if session_name is not None else ""
+        ) or None
         with self._lock:
             now = utc_now()
             git = self._git_reader(self._root)
@@ -155,7 +188,7 @@ class RunService:
                 created_at=now,
                 updated_at=now,
                 params=dict(params or {}),
-                sample=dict(sample) if sample is not None else None,
+                sample=sample_payload,
                 mode=selected,
                 chat_id=chat_id,
                 git_branch=git.branch,
@@ -163,6 +196,8 @@ class RunService:
                 git_dirty=git.dirty,
                 owner_host=self._host,
                 owner_pid=os.getpid(),
+                save_charts=bool(save_charts),
+                session_name=clean_session_name,
             )
             # Persist before any thread starts: a crash after this point still
             # leaves a queued record that recovery and the next advance resume.
@@ -376,6 +411,11 @@ class RunService:
             self._fail(run_id, RuntimeError("Runner disappeared"))
             return
         self._update(run_id, status=PREPARING_SAMPLE, started_at=utc_now())
+        with self._lock:
+            run = self._cache.get(run_id)
+        results_dir: Path | None = None
+        if run is not None and run.save_charts:
+            results_dir = results_dir_for(run, self.results_root)
         try:
             with cancel_scope(cancel):
                 result = _invoke_runner(
@@ -387,6 +427,7 @@ class RunService:
                     cancel=cancel,
                     on_phase=lambda phase: self._set_status(run_id, phase),
                     on_artifact=lambda artifact: self._append_artifact(run_id, artifact),
+                    results_dir=results_dir,
                 )
             self._finish(run_id, result)
         except RunCancelled:

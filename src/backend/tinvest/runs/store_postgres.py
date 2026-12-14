@@ -55,6 +55,8 @@ _COLUMNS: tuple[str, ...] = (
     "message",
     "error",
     "artifacts",
+    "save_charts",
+    "session_name",
 )
 
 _SELECT_COLUMNS = ", ".join(_COLUMNS)
@@ -248,6 +250,8 @@ def _run_to_row(run: Run) -> dict[str, Any]:
         "message": run.message,
         "error": run.error,
         "artifacts": _json(list(run.artifacts or [])),
+        "save_charts": bool(run.save_charts),
+        "session_name": run.session_name,
     }
 
 
@@ -278,4 +282,8 @@ def _row_to_run(row: dict[str, Any]) -> Run:
         message=row.get("message"),
         error=row.get("error"),
         artifacts=list(row.get("artifacts") or []),
+        save_charts=(
+            True if row.get("save_charts") is None else bool(row.get("save_charts"))
+        ),
+        session_name=row.get("session_name"),
     )

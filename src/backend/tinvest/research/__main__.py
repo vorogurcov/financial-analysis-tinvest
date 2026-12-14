@@ -30,6 +30,7 @@ from tinvest.analytics.volume import VolumeConfig, VolumeImpact
 from tinvest.clickhouse.config import clickhouse_settings
 from tinvest.common.paths import project_root
 from tinvest.execution.model import SampleKey
+from tinvest.execution.period import resolve_period
 from tinvest.market.service import market_service
 from tinvest.research.config import load_research_settings
 from tinvest.research.universe import moscow_today
@@ -65,14 +66,18 @@ def main() -> None:
             "TINVEST_CLICKHOUSE_HOST (см. .env.example)."
         )
 
+    today = moscow_today()
+    period_start, period_end = resolve_period({}, today=today)
     bundle = market_service.build_sample(
         token,
         SampleKey(
-            as_of=moscow_today(),
+            as_of=today,
             min_bars=settings.min_bars,
             return_jump=settings.return_jump,
             refresh=settings.refresh,
             tickers=settings.tickers,
+            start=period_start,
+            end=period_end,
         ),
     )
     panel = bundle.panel

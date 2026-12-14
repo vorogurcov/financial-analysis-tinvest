@@ -101,6 +101,8 @@ def _bundle(
             return_jump=0.5,
             refresh=False,
             tickers=panel_tickers,
+            start=date(2024, 1, 1),
+            end=date(2024, 1, 31),
         ),
         universe=_universe(rows),
         panel=panel,
@@ -256,6 +258,8 @@ def _key(
         return_jump=0.5,
         refresh=refresh,
         tickers=(f"T{index}",),
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 31),
     )
 
 
@@ -348,6 +352,8 @@ def test_builds_run_outside_the_cache_lock() -> None:
         return_jump=0.5,
         refresh=False,
         tickers=("SLOW",),
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 31),
     )
     errors: list[BaseException] = []
 

@@ -66,7 +66,7 @@ def _panel(n_tickers: int, n_days: int, *, seed: int = 0) -> PanelFrame:
 
 def _bundle(panel: PanelFrame) -> SampleBundle:
     return SampleBundle(
-        key=SampleKey(as_of=date(2024, 1, 1), min_bars=0, return_jump=0.5, refresh=False, tickers=()),
+        key=SampleKey(as_of=date(2024, 1, 1), min_bars=0, return_jump=0.5, refresh=False, tickers=(), start=date(2020, 1, 2), end=date(2024, 1, 1)),
         universe=_universe(),
         panel=panel,
         market=equal_weight_market(panel),

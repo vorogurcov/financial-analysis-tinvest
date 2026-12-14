@@ -166,8 +166,16 @@ class Store:
         del client
         return []
 
-    def read_candles_bulk(self, client: Any, tickers: list[str], *, class_code: str):
-        del client, class_code
+    def read_candles_bulk(
+        self,
+        client: Any,
+        tickers: list[str],
+        *,
+        class_code: str,
+        start: Any = None,
+        end: Any = None,
+    ):
+        del client, class_code, start, end
         self.events.append("read_candles_bulk")
         self.bulk_reads.append([str(ticker) for ticker in tickers])
         if self.bulk_error is not None:
@@ -301,6 +309,8 @@ def _key(**kwargs: Any) -> SampleKey:
         "return_jump": 0.5,
         "refresh": False,
         "tickers": INCLUDED,
+        "start": date(2023, 1, 1),
+        "end": TODAY,
     }
     parameters.update(kwargs)
     return SampleKey(**parameters)

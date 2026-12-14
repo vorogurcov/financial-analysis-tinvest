@@ -95,6 +95,8 @@ class RunController:
         sample: dict[str, Any] | None,
         mode: str | None = None,
         chat_id: str | None = None,
+        save_charts: bool = True,
+        session_name: str | None = None,
     ) -> Run:
         """Persist a queued run, watch it and start it if the slot is free."""
         run = self.service.enqueue(
@@ -104,6 +106,8 @@ class RunController:
             sample=sample,
             mode=mode,
             chat_id=chat_id,
+            save_charts=save_charts,
+            session_name=session_name,
         )
         self.last_id = run.id
         self.watch(run)

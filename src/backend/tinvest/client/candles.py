@@ -46,6 +46,7 @@ def fetch_candles(
     *,
     allow_empty: bool = False,
     since: datetime | None = None,
+    until: datetime | None = None,
 ) -> CandleFrame:
     """Resolve the ticker on the configured board and download daily candles.
 
@@ -54,15 +55,21 @@ def fetch_candles(
 
     ``since`` overrides the computed window start (``end - lookback_days``) and
     is how the incremental collector asks for "only the tail after the last
-    stored bar". ``allow_empty=True`` turns an empty API answer into a blank
-    frame instead of an error: a top-up with no new bars is a normal outcome.
-    Both defaults preserve the historical behaviour byte for byte.
+    stored bar". ``until`` caps the window end and is always clamped to ``now()``
+    so a selected ``end=today`` never asks the API for future candles.
+    ``allow_empty=True`` turns an empty API answer into a blank frame instead of
+    an error: a top-up with no new bars is a normal outcome. The defaults
+    preserve the historical behaviour byte for byte.
     """
     settings = config or FetchConfig()
     if not token.strip():
         raise ValueError("token must be non-empty")
 
-    end = now()
+    current = _as_utc(now())
+    if until is not None:
+        end = min(_as_utc(until), current)
+    else:
+        end = current
     start = _window_start(settings, since=since, end=end)
     if start >= end:
         # The API rejects an inverted window; there is nothing to download.
@@ -103,14 +110,18 @@ def fetch_candles(
     return frame
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _window_start(
     settings: FetchConfig, *, since: datetime | None, end: datetime
 ) -> datetime:
     if since is None:
         return end - timedelta(days=settings.lookback_days)
-    if since.tzinfo is None:
-        return since.replace(tzinfo=timezone.utc)
-    return since.astimezone(timezone.utc)
+    return _as_utc(since)
 
 
 def _candles_to_frame(candles: list) -> CandleFrame:

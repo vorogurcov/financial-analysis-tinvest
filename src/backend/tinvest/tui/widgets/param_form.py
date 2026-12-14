@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Select, Static
 
 from tinvest.catalog import SAMPLE_FIELDS, get_experiment
+from tinvest.execution.period import resolve_period
 from tinvest.tui.params import parse_field, visible_fields
 
 
@@ -172,11 +173,15 @@ class ParamFormScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any]] | None])
             if spec.get("type") == "number"
             else "text"
         )
-        return Input(
-            value="" if value is None else str(value),
-            id=widget_id,
-            type=input_type,
-        )
+        placeholder = "ГГГГ-ММ-ДД" if spec.get("type") == "date" else None
+        kwargs: dict[str, Any] = {
+            "value": "" if value is None else str(value),
+            "id": widget_id,
+            "type": input_type,
+        }
+        if placeholder:
+            kwargs["placeholder"] = placeholder
+        return Input(**kwargs)
 
     def _value_of(self, section: str, name: str) -> Any:
         widget = self._widgets.get((section, name))
@@ -236,6 +241,7 @@ class ParamFormScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any]] | None])
         sample = dict(self.sample)
         params = dict(self.params)
         values = self._current_values()
+        sample_parse_error = False
 
         for section, target, fields in (
             ("sample", sample, self.sample_fields),
@@ -254,6 +260,8 @@ class ParamFormScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any]] | None])
                     if value is None or value == Select.BLANK:
                         errors.append(f"{spec.get('label') or name}: выберите значение")
                         first_error = first_error or widget
+                        if section == "sample":
+                            sample_parse_error = True
                         continue
                     target[name] = str(value)
                     continue
@@ -261,8 +269,23 @@ class ParamFormScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any]] | None])
                 if error:
                     errors.append(error)
                     first_error = first_error or widget
+                    if section == "sample":
+                        sample_parse_error = True
                     continue
                 target[name] = value
+
+        if not sample_parse_error:
+            try:
+                resolve_period(sample)
+            except ValueError as exc:
+                errors.append(str(exc))
+                period_widget = None
+                message = str(exc)
+                if "Конец" in message or "будущем" in message:
+                    period_widget = self._widgets.get(("sample", "end_date"))
+                if period_widget is None:
+                    period_widget = self._widgets.get(("sample", "start_date"))
+                first_error = first_error or period_widget
 
         if (
             self.experiment_id == "correlation"
