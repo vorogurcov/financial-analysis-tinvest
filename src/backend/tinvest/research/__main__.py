@@ -27,10 +27,12 @@ from tinvest.analytics.distribution import DistributionConfig, ReturnDistributio
 from tinvest.analytics.hypotheses import HypothesisConfig, ReturnHypotheses
 from tinvest.analytics.vol_forecast import VolForecastConfig, VolatilityForecast
 from tinvest.analytics.volume import VolumeConfig, VolumeImpact
+from tinvest.clickhouse.config import clickhouse_settings
 from tinvest.common.paths import project_root
+from tinvest.execution.model import SampleKey
+from tinvest.market.service import market_service
 from tinvest.research.config import load_research_settings
-from tinvest.research.panel import equal_weight_market, load_panel
-from tinvest.research.universe import build_universe, universe_path
+from tinvest.research.universe import moscow_today
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +57,35 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
 
-    build_universe(token, settings, root=root)
-    panel = load_panel(root, return_jump=settings.return_jump)
+    # Market data lives in ClickHouse only; refuse early with a readable text
+    # instead of failing halfway through the collection.
+    if clickhouse_settings() is None:
+        raise RuntimeError(
+            "ClickHouse обязателен для рыночных данных: задайте "
+            "TINVEST_CLICKHOUSE_HOST (см. .env.example)."
+        )
+
+    bundle = market_service.build_sample(
+        token,
+        SampleKey(
+            as_of=moscow_today(),
+            min_bars=settings.min_bars,
+            return_jump=settings.return_jump,
+            refresh=settings.refresh,
+            tickers=settings.tickers,
+        ),
+    )
+    panel = bundle.panel
+    if panel.empty:
+        raise ValueError(
+            "Портфель: нет данных ни по одному тикеру "
+            "(проверьте min_bars и полноту истории в ClickHouse)"
+        )
 
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=figures,
-            universe_path=universe_path(root),
+            universe=bundle.universe,
         )
     )
     analysis.prepare(panel)
@@ -116,7 +140,7 @@ def main() -> None:
             volume_summary.spearman_median,
         )
 
-    market = equal_weight_market(panel)
+    market = bundle.market
     correlation = ReturnCorrelation(
         CorrelationConfig(
             heatmap_path=figures / "task3_corr_heatmap.png",

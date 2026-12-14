@@ -1,0 +1,570 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034
+#
+# `tinvest` — the single entry point of a portable installation.
+#
+# Installed as $PREFIX/bin/tinvest and symlinked from $BIN/tinvest. It resolves
+# its own location through symlinks (no `readlink -f`), loads the layout from
+# $PREFIX/share/paths.conf and the secrets from $ETC/config.env, then either
+# starts the services and TUI or runs a maintenance subcommand.
+#
+# Services are started on demand and never installed into systemd: the TUI is
+# interactive, and a reboot must not leave a database running.
+
+set -Eeuo pipefail
+unset CDPATH
+
+# ---------------------------------------------------------------------------
+# Locate the installation
+# ---------------------------------------------------------------------------
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self="$(dirname "$self")/$target" ;;
+    esac
+done
+BIN_DIR=$(cd -- "$(dirname -- "$self")" && pwd -P)
+PREFIX=$(cd -- "$BIN_DIR/.." && pwd -P)
+
+if [ ! -f "$PREFIX/lib/common.sh" ]; then
+    printf 'ERROR: %s is not a tinvest installation (lib/common.sh missing).\n' "$PREFIX" >&2
+    exit 1
+fi
+
+# shellcheck source=../lib/common.sh
+# shellcheck disable=SC1091
+. "$PREFIX/lib/common.sh"
+# shellcheck source=../lib/seed.sh
+# shellcheck disable=SC1091
+. "$PREFIX/lib/seed.sh"
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
+
+usage() {
+    cat <<'EOF'
+Usage: tinvest [command]
+
+Without a command: start PostgreSQL (if enabled) and ClickHouse, apply
+ClickHouse migrations and open the terminal UI.
+
+Commands:
+  tinvest            start services and the TUI
+  tinvest --demo     TUI with synthetic data; no services, no token, no network
+  tinvest api        start services and the HTTP API (foreground, 127.0.0.1)
+  tinvest stop       stop ClickHouse and PostgreSQL
+  tinvest status     show what is running and where
+  tinvest doctor     verify the installation (add --lifecycle to test stop/start)
+  tinvest logs [ch|pg]
+                     tail the last 200 lines of the ClickHouse, PostgreSQL or
+                     install log (default: install.log)
+  tinvest token set <TOKEN>
+                     replace TINVEST_TOKEN in config.env atomically
+  tinvest reseed --force
+                     drop the ClickHouse database and re-import the bundled seed
+  tinvest ch -- ...  run the bundled ClickHouse client with the right settings
+  tinvest psql       run the bundled psql on the local unix socket
+  tinvest version    print the installed version
+EOF
+}
+
+usage_error() {
+    usage >&2
+    exit 2
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+installed_version() {
+    local manifest="$PREFIX/dist-info/manifest.json"
+    if [ -f "$manifest" ]; then
+        sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1
+        return 0
+    fi
+    if [ -f "$PREFIX/app/pyproject.toml" ]; then
+        sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$PREFIX/app/pyproject.toml" | head -n 1
+    fi
+}
+
+start_services_for() {
+    ensure_services
+    ensure_schema_ch
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_run_tui() {
+    local demo=0 arg
+    for arg in "$@"; do
+        case $arg in
+            --demo) demo=1 ;;
+            *) die "Unknown argument for the TUI: $arg" ;;
+        esac
+    done
+
+    if [ "$demo" = "0" ]; then
+        start_services_for
+    fi
+
+    cd "$PREFIX/app" || die "Cannot enter $PREFIX/app"
+    if [ "$demo" = "1" ]; then
+        exec "$VENV_PY" -m tinvest.tui.cli --demo
+    fi
+    exec "$VENV_PY" -m tinvest.tui.cli
+}
+
+cmd_run_api() {
+    start_services_for
+    cd "$PREFIX/app" || die "Cannot enter $PREFIX/app"
+    exec "$VENV_PY" -m tinvest.api
+}
+
+cmd_stop() {
+    stop_services
+    log "Stopped."
+}
+
+cmd_status() {
+    local version pg_state ch_state api_state
+    version=$(installed_version)
+    printf 'tinvest %s\n' "${version:-unknown}"
+    printf '  prefix:      %s\n' "$PREFIX"
+    printf '  data:        %s\n' "$DATA"
+    printf '  config:      %s\n' "$ETC"
+
+    if [ "$PG_ENABLED" = "1" ]; then
+        if pg_is_running && "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" -q; then
+            pg_state="running on 127.0.0.1:$PG_PORT (socket $DATA/run)"
+        elif pg_is_running; then
+            pg_state="running but not accepting connections on 127.0.0.1:$PG_PORT"
+        else
+            pg_state="stopped"
+        fi
+    else
+        pg_state="disabled (--no-postgres, file-backed run history)"
+    fi
+    printf '  postgresql:  %s\n' "$pg_state"
+
+    if ch_is_running || port_open "$CH_HTTP_PORT"; then
+        local ch_version
+        ch_version=$(ch_query 'SELECT version()' 2>/dev/null | head -n 1 || true)
+        ch_state="running on 127.0.0.1:$CH_HTTP_PORT"
+        [ -n "$ch_version" ] && ch_state="$ch_state (version $ch_version)"
+    else
+        ch_state="stopped"
+    fi
+    printf '  clickhouse:  %s\n' "$ch_state"
+
+    if port_open "$API_PORT"; then
+        api_state="listening on 127.0.0.1:$API_PORT"
+    else
+        api_state="not running"
+    fi
+    printf '  api:         %s\n' "$api_state"
+}
+
+cmd_logs() {
+    local which=${1:-} file
+    case $which in
+        '' | install) file="$DATA/logs/install.log" ;;
+        ch | clickhouse) file="$DATA/logs/clickhouse.log" ;;
+        pg | postgres) file="$DATA/logs/postgres.log" ;;
+        *) usage_error ;;
+    esac
+    [ -f "$file" ] || die "No log file at $file"
+    printf '==> %s (last 200 lines) <==\n' "$file" >&2
+    tail -n 200 "$file"
+    if [ "$which" = "ch" ] || [ "$which" = "clickhouse" ]; then
+        if [ -f "$DATA/logs/clickhouse.err.log" ]; then
+            printf '==> %s (last 100 lines) <==\n' "$DATA/logs/clickhouse.err.log" >&2
+            tail -n 100 "$DATA/logs/clickhouse.err.log"
+        fi
+    fi
+}
+
+cmd_token() {
+    local action=${1:-} token config tmp line found=0
+    [ "$action" = "set" ] || usage_error
+    [ "$#" -ge 2 ] || die "Usage: tinvest token set <TOKEN>"
+    token=$2
+    [ -n "$token" ] || die "The token is empty"
+    case $token in
+        *[!A-Za-z0-9._~+/=-]*)
+            die "The token contains characters that cannot be stored in config.env"
+            ;;
+    esac
+
+    config="$ETC/config.env"
+    [ -f "$config" ] || die "Missing $config; run install.sh"
+    tmp=$(mktemp "$ETC/.config.env.XXXXXX") || die "Cannot create a temporary file in $ETC"
+    chmod 600 "$tmp"
+    {
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in
+                TINVEST_TOKEN=*)
+                    printf 'TINVEST_TOKEN=%s\n' "$token"
+                    found=1
+                    ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done <"$config"
+        if [ "$found" = "0" ]; then
+            printf 'TINVEST_TOKEN=%s\n' "$token"
+        fi
+    } >"$tmp"
+    mv -f "$tmp" "$config"
+    chmod 600 "$config"
+    log "Token saved to $config."
+}
+
+cmd_reseed() {
+    local force=0 arg started=0
+    for arg in "$@"; do
+        case $arg in
+            --force) force=1 ;;
+            *) die "Unknown argument for reseed: $arg" ;;
+        esac
+    done
+    [ "$force" = "1" ] || die "tinvest reseed drops the ClickHouse database; re-run with 'tinvest reseed --force'"
+
+    if ! ch_is_running; then
+        start_ch
+        started=1
+    fi
+    ensure_schema_ch
+    RESEED=1
+    seed_import
+    if [ "$started" = "1" ]; then
+        stop_ch
+    fi
+    log "Reseed complete."
+}
+
+cmd_ch() {
+    if [ "${1:-}" = "--" ]; then
+        shift
+    fi
+    CLICKHOUSE_HOST="$CH_HOST" \
+        CLICKHOUSE_PORT="$CH_TCP_PORT" \
+        CLICKHOUSE_USER="$CH_USER" \
+        CLICKHOUSE_PASSWORD="$CH_PASSWORD" \
+        exec "$PREFIX/vendor/clickhouse" client \
+        --host "$CH_HOST" --port "$CH_TCP_PORT" --user "$CH_USER" "$@"
+}
+
+cmd_psql() {
+    [ "$PG_ENABLED" = "1" ] || die "PostgreSQL is disabled (installed with --no-postgres)"
+    exec "$PG_BIN/psql" -h "$DATA/run" -p "$PG_PORT" -U tinvest -d tinvest "$@"
+}
+
+cmd_version() {
+    local version
+    version=$(installed_version)
+    [ -n "$version" ] || die "Cannot determine the installed version (dist-info/manifest.json is missing)"
+    printf 'tinvest %s\n' "$version"
+}
+
+# ---------------------------------------------------------------------------
+# Doctor
+# ---------------------------------------------------------------------------
+
+DOCTOR_FAILURES=0
+
+doctor_ok() {
+    printf '  [ok]   %s\n' "$*"
+}
+
+doctor_warn() {
+    printf '  [warn] %s\n' "$*"
+}
+
+doctor_fail() {
+    printf '  [FAIL] %s\n' "$*" >&2
+    DOCTOR_FAILURES=$((DOCTOR_FAILURES + 1))
+}
+
+doctor_version() {
+    local runtime_version
+    if [ ! -x "$RUNTIME_PY" ]; then
+        doctor_fail "runtime python is missing: $RUNTIME_PY"
+    else
+        runtime_version=$("$RUNTIME_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
+        if [ "$runtime_version" = "3.12" ]; then
+            doctor_ok "runtime python 3.12 ($RUNTIME_PY)"
+        else
+            doctor_fail "runtime python is ${runtime_version:-unknown}, expected 3.12"
+        fi
+    fi
+
+    if (cd "$PREFIX/app" && "$VENV_PY" -c 'import tinvest, sklearn, textual' >/dev/null 2>&1); then
+        doctor_ok "venv imports tinvest, sklearn and textual (libgomp is loadable)"
+    else
+        doctor_fail "the virtualenv cannot import tinvest/sklearn/textual"
+    fi
+}
+
+doctor_postgres() {
+    [ "$PG_ENABLED" = "1" ] || return 0
+    if pg_is_running; then
+        doctor_ok "PostgreSQL process is running"
+    else
+        doctor_fail "PostgreSQL is not running"
+        return 0
+    fi
+    if "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" -q; then
+        doctor_ok "PostgreSQL accepts connections on 127.0.0.1:$PG_PORT"
+    else
+        doctor_fail "PostgreSQL does not accept connections on 127.0.0.1:$PG_PORT"
+        return 0
+    fi
+    if [ "$("$PG_BIN/psql" -h "$DATA/run" -p "$PG_PORT" -U tinvest -d tinvest -tAc 'SELECT 1' 2>/dev/null || true)" = "1" ]; then
+        doctor_ok "PostgreSQL answers SELECT 1 over the unix socket"
+    else
+        doctor_fail "PostgreSQL does not answer SELECT 1 over $DATA/run"
+    fi
+
+    # Touch the store so migrations are applied, then check the runs table.
+    if (cd "$PREFIX/app" && "$VENV_PY" -c '
+from tinvest.runs.store_factory import build_run_store
+build_run_store(kind="postgres").list(limit=1)
+' >/dev/null 2>&1); then
+        doctor_ok "run history store is reachable and migrated"
+    else
+        doctor_fail "the PostgreSQL run-history store cannot be opened"
+    fi
+    if [ "$("$PG_BIN/psql" -h "$DATA/run" -p "$PG_PORT" -U tinvest -d tinvest -tAc "SELECT to_regclass('public.runs') IS NOT NULL" 2>/dev/null || true)" = "t" ]; then
+        doctor_ok "table runs exists"
+    else
+        doctor_fail "table runs is missing"
+    fi
+}
+
+doctor_clickhouse() {
+    if ! ch_is_running; then
+        doctor_fail "ClickHouse is not running"
+        return 0
+    fi
+    if ch_ping; then
+        doctor_ok "ClickHouse answers SELECT 1 on 127.0.0.1:$CH_TCP_PORT"
+    else
+        doctor_fail "ClickHouse does not answer SELECT 1 on 127.0.0.1:$CH_TCP_PORT"
+        return 0
+    fi
+
+    local count
+    count=$(ch_query "SELECT count() FROM \`$CH_DB\`.candles_daily FINAL" 2>/dev/null || true)
+    case $count in
+        '' | *[!0-9]*) doctor_fail "cannot count candles_daily" ;;
+        *)
+            if [ "$count" -gt 0 ]; then
+                doctor_ok "candles_daily has $count rows"
+            else
+                doctor_fail "candles_daily is empty"
+            fi
+            ;;
+    esac
+
+    local manifest="$PREFIX/share/seed/manifest.json"
+    if [ -f "$manifest" ]; then
+        local sample_id
+        sample_id=$(seed_manifest_value sample_id 2>/dev/null || true)
+        if [ -n "$sample_id" ]; then
+            local found
+            found=$(ch_query "SELECT count() FROM \`$CH_DB\`.sample_publications WHERE sample_id = '$sample_id'" 2>/dev/null || true)
+            case $found in
+                '' | *[!0-9]*) doctor_fail "cannot read sample_publications" ;;
+                *)
+                    if [ "$found" -gt 0 ]; then
+                        doctor_ok "sample $sample_id is published"
+                    else
+                        doctor_fail "sample $sample_id from the seed manifest is not published"
+                    fi
+                    ;;
+            esac
+        fi
+        local expected_tickers
+        expected_tickers=$(seed_manifest_value tickers 2>/dev/null | "$RUNTIME_PY" -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || true)
+        local actual_tickers
+        actual_tickers=$(ch_query "SELECT length(tickers) FROM \`$CH_DB\`.universe_builds ORDER BY built_at DESC LIMIT 1" 2>/dev/null || true)
+        case $actual_tickers in
+            '' | *[!0-9]*) doctor_warn "cannot read the latest universe catalog size" ;;
+            *)
+                if [ -n "$expected_tickers" ] && [ "$actual_tickers" = "$expected_tickers" ]; then
+                    doctor_ok "latest catalog has $actual_tickers tickers (matches the seed)"
+                elif [ "$actual_tickers" -ge 1 ]; then
+                    doctor_warn "latest catalog has $actual_tickers tickers (seed manifest: ${expected_tickers:-unknown})"
+                else
+                    doctor_fail "latest catalog is empty"
+                fi
+                ;;
+        esac
+    else
+        doctor_warn "no seed manifest (installed with --no-seed); skipping sample checks"
+    fi
+}
+
+doctor_state() {
+    local probe="$DATA/app-data/state/.doctor.$$"
+    if : >"$probe" 2>/dev/null; then
+        rm -f "$probe"
+        doctor_ok "$DATA/app-data/state is writable"
+    else
+        doctor_fail "$DATA/app-data/state is not writable"
+    fi
+
+    local config="$ETC/config.env"
+    if [ -f "$config" ]; then
+        local mode owner
+        mode=$(stat -c '%a' "$config" 2>/dev/null || true)
+        owner=$(stat -c '%u' "$config" 2>/dev/null || true)
+        if [ "$mode" = "600" ]; then
+            doctor_ok "config.env is 0600"
+        else
+            doctor_fail "config.env has mode ${mode:-unknown}, expected 600"
+        fi
+        if [ "$owner" = "$(id -u)" ]; then
+            doctor_ok "config.env is owned by the current user"
+        else
+            doctor_fail "config.env is owned by uid ${owner:-unknown}, not $(id -u)"
+        fi
+    else
+        doctor_fail "$config is missing"
+    fi
+
+    if [ -L "$PREFIX/app/.env" ] && [ -r "$PREFIX/app/.env" ]; then
+        doctor_ok "app/.env is a working symlink to $ETC/config.env"
+    else
+        doctor_fail "app/.env is not a working symlink"
+    fi
+}
+
+doctor_ports() {
+    local entry label port
+    for entry in "api:$API_PORT" "postgresql:$PG_PORT" "clickhouse-http:$CH_HTTP_PORT" "clickhouse-native:$CH_TCP_PORT"; do
+        label=${entry%%:*}
+        port=${entry#*:}
+        if [ "$label" = "postgresql" ] && [ "$PG_ENABLED" != "1" ]; then
+            continue
+        fi
+        if ! port_open "$port"; then
+            if [ "$label" = "api" ]; then
+                doctor_warn "$label is not listening (start it with 'tinvest api')"
+            else
+                doctor_warn "$label is not listening on $port"
+            fi
+            continue
+        fi
+        if listening_publicly "$port"; then
+            doctor_fail "$label listens on 0.0.0.0:$port; it must be bound to 127.0.0.1"
+        else
+            doctor_ok "$label listens on 127.0.0.1:$port"
+        fi
+    done
+}
+
+doctor_version_drift() {
+    local dist_version app_version
+    dist_version=$(installed_version)
+    if [ ! -f "$PREFIX/dist-info/manifest.json" ]; then
+        doctor_warn "dist-info/manifest.json is missing (development tree?)"
+        return 0
+    fi
+    app_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$PREFIX/app/pyproject.toml" 2>/dev/null | head -n 1)
+    if [ -n "$dist_version" ] && [ "$dist_version" = "$app_version" ]; then
+        doctor_ok "version $dist_version matches app/pyproject.toml"
+    else
+        doctor_warn "version drift: dist-info says ${dist_version:-unknown}, app/pyproject.toml says ${app_version:-unknown}"
+    fi
+}
+
+doctor_lifecycle() {
+    if stop_services; then
+        doctor_ok "tinvest stop completed"
+    else
+        doctor_fail "tinvest stop failed"
+        return 0
+    fi
+    if pg_is_running || ch_is_running; then
+        doctor_fail "a service is still running after stop"
+    else
+        doctor_ok "no service process is left after stop"
+    fi
+    if ensure_services; then
+        doctor_ok "services start again after stop"
+    else
+        doctor_fail "services did not start after stop"
+    fi
+}
+
+cmd_doctor() {
+    local lifecycle=0 arg
+    for arg in "$@"; do
+        case $arg in
+            --lifecycle) lifecycle=1 ;;
+            *) die "Unknown argument for doctor: $arg" ;;
+        esac
+    done
+
+    log "Starting services for the check..."
+    ensure_services
+
+    doctor_version
+    doctor_postgres
+    doctor_clickhouse
+    doctor_state
+    doctor_ports
+    doctor_version_drift
+    if [ "$lifecycle" = "1" ]; then
+        doctor_lifecycle
+    fi
+
+    if [ "$DOCTOR_FAILURES" -gt 0 ]; then
+        printf '\n%d check(s) failed.\n' "$DOCTOR_FAILURES" >&2
+        exit 1
+    fi
+    printf '\nAll checks passed.\n'
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+main() {
+    [ -f "$PREFIX/share/paths.conf" ] || die "Missing $PREFIX/share/paths.conf; run install.sh"
+    config_load
+    app_env
+
+    local cmd=${1:-}
+    if [ "$#" -gt 0 ]; then
+        shift
+    fi
+
+    case $cmd in
+        '') cmd_run_tui ;;
+        --demo | demo) cmd_run_tui --demo ;;
+        api) cmd_run_api ;;
+        stop) cmd_stop ;;
+        status) cmd_status ;;
+        doctor) cmd_doctor "$@" ;;
+        logs) cmd_logs "$@" ;;
+        token) cmd_token "$@" ;;
+        reseed) cmd_reseed "$@" ;;
+        ch) cmd_ch "$@" ;;
+        psql) cmd_psql "$@" ;;
+        version | --version | -V) cmd_version ;;
+        -h | --help | help)
+            usage
+            exit 0
+            ;;
+        *) usage_error ;;
+    esac
+}
+
+main "$@"

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_curve
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.charts.spec import ChartSeries, ChartSpec
 
 _CALIBRATION_BINS = 10
@@ -21,6 +22,7 @@ def vol_forecast_charts(
     probability: np.ndarray | None,
     calibration: str,
 ) -> list[ChartSpec]:
+    check_cancel()
     if not gate_passed or y_true is None:
         return []
     charts = [_roc(y_true=y_true, scores=scores, aucs=aucs), _importance(importance)]

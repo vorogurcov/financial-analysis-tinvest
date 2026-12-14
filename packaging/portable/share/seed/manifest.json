@@ -1,0 +1,51 @@
+{
+  "app_version": "0.1.0",
+  "catalog_id": "sha256:09afc2ffdb4234c3e39fba7bf135a172",
+  "ch_schema_version": "0002_market_source",
+  "clickhouse_version": "25.8.33.6",
+  "doc": "seed",
+  "generated_at": "2026-12-14T08:%i:02Z",
+  "git_commit": "e3f5d2d",
+  "panel_end": "2026-12-11T00:00:00Z",
+  "panel_start": "2018-09-06T00:00:00Z",
+  "rows": {
+    "candles_daily": 32727,
+    "ch_schema_migrations": 2,
+    "dropped_returns": 0,
+    "fetch_errors": 0,
+    "market_daily": 2218,
+    "panel_daily": 32712,
+    "sample_publications": 1,
+    "universe_builds": 1,
+    "universe_catalog": 15
+  },
+  "sample_id": "sha256:2768cc41a3e1262bb3ecc8c656afcb97",
+  "sha256": {
+    "candles_daily.native.gz": "370a50e1e8c168ec185a48b1feb26b92e40822fc601b7c86922f2f75c406f833",
+    "ch_schema_migrations.native.gz": "59b38125f922d53053de71ba64217539a13ec9025fa441a5104c70b8e1da5380",
+    "dropped_returns.native.gz": "9ceffb7310338057cfe71a4ae1e2c98d2c485d81cdef906532a801f457a38d64",
+    "fetch_errors.native.gz": "9ceffb7310338057cfe71a4ae1e2c98d2c485d81cdef906532a801f457a38d64",
+    "market_daily.native.gz": "a51899f1cea769e3a74f8bdc6ce03af258b79e91ca9471fa6968383deec2f078",
+    "panel_daily.native.gz": "b9da22f9981f5cba2608c2cc81109497bb8e225e52f06cb984be8775651de865",
+    "sample_publications.native.gz": "6bcb17a7c211f450df5ccd001fc57a4ac31f4d55d043504aff15acaee6c5c29d",
+    "universe_builds.native.gz": "bfa292e84d7e6e24099a7066e084874902a90476ab3f925baa3ff52b4e030625",
+    "universe_catalog.native.gz": "65ec1ec9446d33166db53061c7dcbb046aefcd1f06bfbaf009e5916fc5017091"
+  },
+  "tickers": [
+    "CHMF",
+    "GAZP",
+    "GMKN",
+    "LKOH",
+    "MOEX",
+    "MTSS",
+    "NVTK",
+    "PLZL",
+    "ROSN",
+    "SBER",
+    "T",
+    "TATN",
+    "VTBR",
+    "X5",
+    "YDEX"
+  ]
+}

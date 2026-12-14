@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 from scipy import stats
 import statsmodels.formula.api as smf
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
 from tinvest.charts.spec import ChartSpec
 from tinvest.charts.stats import decile_means
@@ -156,6 +157,7 @@ class VolumeImpact(Analysis[VolumeTables]):
 
         excluded_rows: list[dict[str, object]] = []
         for ticker in all_tickers:
+            check_cancel()
             n_rows = int(counts.get(ticker, 0))
             if ticker not in keep:
                 excluded_rows.append(
@@ -450,6 +452,7 @@ def _excluded_frame(rows: list[dict[str, object]]) -> VolumeExcludedFrame:
 def _spearman_by_ticker(sample: pd.DataFrame) -> VolumeSpearmanFrame:
     rows: list[dict[str, object]] = []
     for ticker, chunk in sample.groupby("ticker", sort=True):
+        check_cancel()
         x = chunk["abn_volume"].to_numpy(dtype=float)
         y = chunk["abs_return"].to_numpy(dtype=float)
         if len(x) < 3:

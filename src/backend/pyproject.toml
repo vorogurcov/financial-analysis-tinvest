@@ -5,9 +5,12 @@ description = "Financial analytics of the Russian market on the T-Invest API"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "clickhouse-connect>=0.8",
     "fastapi",
     "matplotlib",
     "pandas",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
     "pyarrow>=26.0.1",
     "python-dotenv",
     "scikit-learn>=1.9.1",
@@ -17,8 +20,12 @@ dependencies = [
     "uvicorn[standard]",
 ]
 
+[project.optional-dependencies]
+tui = ["textual>=8.2,<9"]
+
 [project.scripts]
 tinvest-api = "tinvest.api.__main__:main"
+tinvest-tui = "tinvest.tui.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
@@ -35,9 +42,16 @@ explicit = true
 [tool.uv.sources]
 t-tech-investments = { index = "tbank" }
 
+[tool.pytest.ini_options]
+markers = [
+    "postgres: integration tests requiring a PostgreSQL database",
+    "clickhouse: integration tests requiring a ClickHouse server",
+]
+
 [dependency-groups]
 dev = [
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
     "pytest>=9.2.0",
+    "textual>=8.2,<9",
 ]

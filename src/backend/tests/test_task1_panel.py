@@ -15,6 +15,7 @@ from tinvest.research.panel import PanelFrame, equal_weight_market, load_panel
 from tinvest.research.universe import (
     CandidateEval,
     UniverseFrame,
+    read_universe,
     select_included,
     universe_path,
 )
@@ -109,7 +110,7 @@ def test_ann_vol_matches_std_formula(tmp_path: Path) -> None:
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=tmp_path / "figures",
-            universe_path=universe_path(tmp_path),
+            universe=read_universe(tmp_path),
         )
     )
     metrics = analysis.prepare(panel)
@@ -141,16 +142,23 @@ def test_price_jump_sets_nan_and_logs_drop(tmp_path: Path) -> None:
     assert dropped.iloc[0]["ticker"] == "JMP"
 
 
-def test_max_names_keeps_top_turnover() -> None:
+def test_select_included_has_no_turnover_cap() -> None:
     evaluations = [
         CandidateEval("LOW", "f1", n_bars=300, median_turnover_rub=10.0),
         CandidateEval("MID", "f2", n_bars=300, median_turnover_rub=50.0),
         CandidateEval("HIGH", "f3", n_bars=300, median_turnover_rub=100.0),
     ]
-    reasons = select_included(evaluations, min_bars=252, max_names=2)
-    assert reasons["HIGH"] == ""
-    assert reasons["MID"] == ""
-    assert reasons["LOW"] == "over_cap"
+    reasons = select_included(evaluations, min_bars=252)
+    assert reasons == {"LOW": "", "MID": "", "HIGH": ""}
+
+
+def test_select_included_keeps_bar_and_turnover_reasons() -> None:
+    evaluations = [
+        CandidateEval("SHORT", "f1", n_bars=10, median_turnover_rub=100.0),
+        CandidateEval("DEAD", "f2", n_bars=300, median_turnover_rub=0.0),
+    ]
+    reasons = select_included(evaluations, min_bars=252)
+    assert reasons == {"SHORT": "too_few_bars", "DEAD": "zero_turnover"}
 
 
 def test_equal_weight_market_requires_coverage() -> None:
@@ -196,7 +204,7 @@ def test_prepare_empty_panel_raises(tmp_path: Path) -> None:
     analysis = ReturnDistribution(
         DistributionConfig(
             figures_dir=tmp_path / "figures",
-            universe_path=tmp_path / "data" / "processed" / "universe.parquet",
+            universe=UniverseFrame.blank(),
         )
     )
     with pytest.raises(ValueError, match="выборка пуста"):

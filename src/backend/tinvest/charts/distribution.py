@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.distribution import regression_eligible_mask
 from tinvest.charts.spec import ChartSeries, ChartSpec
 from tinvest.charts.stats import (
@@ -17,6 +18,7 @@ from tinvest.research.panel import PanelFrame
 
 
 def distribution_charts(panel: PanelFrame, metrics: pd.DataFrame) -> list[ChartSpec]:
+    check_cancel()
     panel_df = pd.DataFrame(panel)
     metrics_df = pd.DataFrame(metrics)
     return [

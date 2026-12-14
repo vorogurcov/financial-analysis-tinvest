@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from t_tech.invest import CandleInterval, Client
@@ -40,15 +40,37 @@ class FetchConfig:
         object.__setattr__(self, "figi", figi)
 
 
-def fetch_candles(token: str, config: FetchConfig | None = None) -> CandleFrame:
+def fetch_candles(
+    token: str,
+    config: FetchConfig | None = None,
+    *,
+    allow_empty: bool = False,
+    since: datetime | None = None,
+) -> CandleFrame:
     """Resolve the ticker on the configured board and download daily candles.
 
     When ``figi`` is set on the config, candles are fetched with that identifier
     and ``find_instrument`` is not called.
+
+    ``since`` overrides the computed window start (``end - lookback_days``) and
+    is how the incremental collector asks for "only the tail after the last
+    stored bar". ``allow_empty=True`` turns an empty API answer into a blank
+    frame instead of an error: a top-up with no new bars is a normal outcome.
+    Both defaults preserve the historical behaviour byte for byte.
     """
     settings = config or FetchConfig()
     if not token.strip():
         raise ValueError("token must be non-empty")
+
+    end = now()
+    start = _window_start(settings, since=since, end=end)
+    if start >= end:
+        # The API rejects an inverted window; there is nothing to download.
+        if allow_empty:
+            return CandleFrame.blank()
+        raise RuntimeError(
+            "Candle window is empty: 'since' must be earlier than the current time."
+        )
 
     with Client(token) as client:
         if settings.figi is not None:
@@ -66,8 +88,6 @@ def fetch_candles(token: str, config: FetchConfig | None = None) -> CandleFrame:
                 )
             instrument_id = matches[0].figi
 
-        end = now()
-        start = end - timedelta(days=settings.lookback_days)
         candles = list(
             client.get_all_candles(
                 instrument_id=instrument_id,
@@ -78,9 +98,19 @@ def fetch_candles(token: str, config: FetchConfig | None = None) -> CandleFrame:
         )
 
     frame = _candles_to_frame(candles)
-    if frame.empty:
+    if frame.empty and not allow_empty:
         raise RuntimeError("No candles were returned. Check the token and ticker.")
     return frame
+
+
+def _window_start(
+    settings: FetchConfig, *, since: datetime | None, end: datetime
+) -> datetime:
+    if since is None:
+        return end - timedelta(days=settings.lookback_days)
+    if since.tzinfo is None:
+        return since.replace(tzinfo=timezone.utc)
+    return since.astimezone(timezone.utc)
 
 
 def _candles_to_frame(candles: list) -> CandleFrame:

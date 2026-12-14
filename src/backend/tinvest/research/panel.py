@@ -12,6 +12,7 @@ import pandas as pd
 from tinvest.common.frame import TypedFrame
 from tinvest.common.paths import project_root
 from tinvest.research.universe import (
+    UniverseFrame,
     clean_ohlcv,
     moscow_today,
     processed_dir,
@@ -127,15 +128,22 @@ def load_panel(
     root: Path | str | None = None,
     *,
     return_jump: float = 0.5,
+    universe: UniverseFrame | None = None,
 ) -> PanelFrame:
     """Assemble the long panel for included universe tickers.
+
+    ``universe`` lets a caller pass the catalog it has just built instead of
+    re-reading ``universe.parquet`` from disk: with portfolios, that file holds
+    whichever composition was written last, which is not necessarily the one
+    this run asked for (P0-2). The argument is optional so ``research
+    __main__``, ``import_parquet`` and the existing tests keep reading the file.
 
     The panel is kept in memory. Jump-filtered returns are written to
     ``data/processed/dropped_returns.csv`` (rewritten each call).
     """
     base = Path(root) if root is not None else project_root()
-    universe = read_universe(base)
-    included = universe.loc[universe["included"]].copy()
+    catalog = universe if universe is not None else read_universe(base)
+    included = catalog.loc[catalog["included"]].copy()
     today = moscow_today()
 
     panels: list[pd.DataFrame] = []

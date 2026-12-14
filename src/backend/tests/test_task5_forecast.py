@@ -229,6 +229,11 @@ def test_gate_skips_training(tmp_path: Path) -> None:
     assert tables.metrics.empty
     summary = analysis.get_summary()
     assert summary.gate_passed is False
+    # Five blocking checks: n_tickers is reported (10) but no longer gates.
+    gate = pd.read_csv(tmp_path / "task5_gate.csv")
+    assert len(gate) == 5
+    assert "n_tickers" not in set(gate["check"])
+    assert summary.n_tickers == 10
     analysis.plot()
 
 

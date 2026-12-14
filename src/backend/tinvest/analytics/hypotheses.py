@@ -16,7 +16,9 @@ from scipy import stats
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.stats.multitest import multipletests
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.analytics.base import Analysis
+from tinvest.analytics.reliability import REASON_HYPOTHESES, warn_small_cross_section
 from tinvest.charts.spec import ChartSpec
 from tinvest.common.frame import TypedFrame
 from tinvest.research.panel import PanelFrame
@@ -137,6 +139,9 @@ class ReturnHypotheses(Analysis[HypothesisTables]):
         self._panel: PanelFrame | None = None
         self._series: dict[str, pd.DataFrame] | None = None
         self._summaries: list[HypothesisSummary] | None = None
+        #: Holm correction and reject shares run on this many names; it equals
+        #: the portfolio size when the portfolio is below the recommendation.
+        self._effective_min_tickers: int = config.min_tickers
 
     def prepare(self, panel: PanelFrame) -> PanelFrame:  # type: ignore[override]
         if panel.empty:
@@ -155,6 +160,14 @@ class ReturnHypotheses(Analysis[HypothesisTables]):
         if self._series is None:
             raise RuntimeError("Call prepare() before analyze()")
 
+        n_names = len(self._series)
+        self._effective_min_tickers = max(1, min(self.config.min_tickers, n_names))
+        self.reliability_note = warn_small_cross_section(
+            experiment="Гипотезы",
+            n_names=n_names,
+            required=self.config.min_tickers,
+            reason=REASON_HYPOTHESES,
+        )
         rows = _compute_tests(
             self._series,
             ljung_lags=self.config.ljung_lags,
@@ -164,14 +177,14 @@ class ReturnHypotheses(Analysis[HypothesisTables]):
         )
         tests_df = _apply_holm_families(
             rows,
-            min_tickers=self.config.min_tickers,
+            min_tickers=self._effective_min_tickers,
             alpha=self.config.alpha,
         )
         tests = _tests_frame(tests_df)
         summaries = _build_summaries(
             tests_df,
             alpha=self.config.alpha,
-            min_tickers=self.config.min_tickers,
+            min_tickers=self._effective_min_tickers,
         )
         summary = _summary_frame(summaries)
 
@@ -195,7 +208,7 @@ class ReturnHypotheses(Analysis[HypothesisTables]):
             pd.DataFrame(self._results.tests),
             ljung_lags=self.config.ljung_lags,
             min_returns=self.config.min_returns,
-            min_tickers=self.config.min_tickers,
+            min_tickers=self._effective_min_tickers,
             alpha=self.config.alpha,
         )
 
@@ -213,7 +226,7 @@ class ReturnHypotheses(Analysis[HypothesisTables]):
         reject_fig = _plot_reject_share(
             pd.DataFrame(self._results.tests),
             alpha=self.config.alpha,
-            min_tickers=self.config.min_tickers,
+            min_tickers=self._effective_min_tickers,
         )
         _save_figure(reject_fig, self.config.reject_share_path)
 
@@ -228,6 +241,7 @@ def _prepare_series(panel: PanelFrame, *, rv_window: int) -> dict[str, pd.DataFr
     working["time"] = pd.to_datetime(working["time"], utc=True)
     series: dict[str, pd.DataFrame] = {}
     for ticker, chunk in working.groupby("ticker", sort=True):
+        check_cancel()
         ordered = chunk.sort_values("time", kind="mergesort")
         mask = ordered["log_return"].notna()
         subset = ordered.loc[mask, ["time", "log_return"]].copy()
@@ -314,6 +328,7 @@ def _compute_tests(
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for ticker in sorted(series):
+        check_cancel()
         frame = series[ticker]
         r = frame["r"].to_numpy(dtype=float)
         n = int(r.size)

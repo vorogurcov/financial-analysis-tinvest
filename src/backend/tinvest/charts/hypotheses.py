@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from tinvest.analytics.cancel import check_cancel
 from tinvest.charts.spec import ChartSeries, ChartSpec
 from tinvest.charts.stats import boxplot_stats
 
@@ -24,6 +25,7 @@ def hypotheses_charts(
     min_tickers: int,
     alpha: float,
 ) -> list[ChartSpec]:
+    check_cancel()
     return [
         _acf_chart(series, lags=ljung_lags, min_returns=min_returns),
         _reject_share_chart(tests, alpha=alpha, min_tickers=min_tickers),
