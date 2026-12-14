@@ -71,7 +71,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y shellcheck bats
-          shellcheck -x packaging/portable/install.sh packaging/portable/uninstall.sh \
+          shellcheck -x -P packaging/portable packaging/portable/install.sh packaging/portable/uninstall.sh \
             packaging/portable/bin/tinvest packaging/portable/lib/common.sh \
             packaging/portable/lib/seed.sh packaging/portable/tests/smoke-container.sh
           bats packaging/portable/tests
@@ -352,19 +352,26 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import hashlib
+          import importlib.util
           import json
           import pathlib
-          import sys
 
-          sys.path.insert(0, "src/backend")
-          from tinvest.clickhouse.schema import CH_MIGRATIONS
+          # Load schema.py by path: importing tinvest.clickhouse.schema would
+          # execute tinvest/__init__.py and require pandas, which is absent in
+          # this lightweight job on a plain push.
+          spec = importlib.util.spec_from_file_location(
+              "tinvest_schema", "src/backend/tinvest/clickhouse/schema.py"
+          )
+          schema = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(schema)
+          ch_migrations = schema.CH_MIGRATIONS
 
           root = pathlib.Path("packaging/portable/share/seed")
           manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
           assert manifest["doc"] == "seed", manifest.get("doc")
-          assert manifest["ch_schema_version"] == CH_MIGRATIONS[-1][0], (
+          assert manifest["ch_schema_version"] == ch_migrations[-1][0], (
               manifest["ch_schema_version"],
-              CH_MIGRATIONS[-1][0],
+              ch_migrations[-1][0],
           )
           assert len(manifest["tickers"]) == 15, manifest["tickers"]
           for name, expected in manifest["sha256"].items():
