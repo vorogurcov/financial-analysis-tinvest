@@ -4,8 +4,10 @@ name: release-linux
 #
 #   push to master          -> build, smoke-test, refresh the rolling `latest`
 #                              prerelease
-#   workflow_dispatch        -> the same; `refresh_seed` rebuilds the seed from
-#                              the T-Bank API, `publish` forces a release
+#   push to develop         -> lint only (fast feedback; never publishes)
+#   workflow_dispatch        -> the full build on the chosen branch; `publish`
+#                              forces a release, `refresh_seed` rebuilds the
+#                              seed from the T-Bank API
 #
 # Distribute only master: develop is not a distribution branch. A v* tag is not
 # a trigger; when the checkout is a tag it only supplies the version number
@@ -13,7 +15,7 @@ name: release-linux
 
 on:
   push:
-    branches: [master]
+    branches: [master, develop]
   workflow_dispatch:
     inputs:
       refresh_seed:
@@ -89,6 +91,7 @@ jobs:
   # runtime/ + vendor/ + app/.venv: everything that is not application source.
   # -------------------------------------------------------------------------
   vendor:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -299,6 +302,7 @@ jobs:
   # The seed: committed by default, optionally rebuilt from a live API run.
   # -------------------------------------------------------------------------
   seed:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     services:
       clickhouse:
@@ -402,6 +406,7 @@ jobs:
   # -------------------------------------------------------------------------
   package:
     needs: [lint, vendor, seed]
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -551,6 +556,7 @@ jobs:
   # -------------------------------------------------------------------------
   smoke:
     needs: [package]
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -601,7 +607,7 @@ jobs:
   # -------------------------------------------------------------------------
   release:
     needs: [package, smoke]
-    if: github.event_name == 'push' || inputs.publish
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

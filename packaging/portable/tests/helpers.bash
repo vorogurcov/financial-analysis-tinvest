@@ -26,6 +26,9 @@ make_fake_archive() {
     ARCHIVE="$WORK/archive"
     mkdir -p "$ARCHIVE"
     cp -a "$PKG_DIR/." "$ARCHIVE/"
+    # The release job chmods these before packing; the git checkout on CI may
+    # have lost the executable bit (core.filemode=false on some filesystems).
+    chmod +x "$ARCHIVE/install.sh" "$ARCHIVE/uninstall.sh" "$ARCHIVE/bin/tinvest"
 
     # A tiny seed is enough for the preflight; --dry-run never reads the files.
     rm -rf "$ARCHIVE/share/seed"
