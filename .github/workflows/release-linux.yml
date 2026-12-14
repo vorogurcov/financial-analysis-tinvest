@@ -256,12 +256,18 @@ jobs:
       - name: Build the relocatable virtualenv
         run: |
           set -euo pipefail
+          # t-tech-investments comes from the T-Bank package index, whose TLS
+          # chain is signed by the Russian Trusted Root CA (bundled under
+          # stage/vendor/certs). uv needs it as SSL_CERT_FILE.
+          mkdir -p /tmp/ca
+          cat /etc/ssl/certs/ca-certificates.crt "$GITHUB_WORKSPACE/stage/vendor/certs/"*.crt > /tmp/ca/bundle.crt
           (
             cd stage/app
             UV_CACHE_DIR="$GITHUB_WORKSPACE/.uv-cache" \
             UV_PYTHON_DOWNLOADS=never \
             UV_LINK_MODE=copy \
             UV_SYSTEM_CERTS=1 \
+            SSL_CERT_FILE=/tmp/ca/bundle.crt \
               "$GITHUB_WORKSPACE/stage/runtime/bin/uv" sync \
                 --frozen --no-dev --extra tui --no-install-project \
                 --python "$GITHUB_WORKSPACE/stage/runtime/bin/python3.12"
